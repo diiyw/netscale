@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,15 +22,30 @@ type registry struct {
 	mu         sync.Mutex
 	networks   map[string]map[string]Registration
 	iceOffers  map[string]map[string]map[string]ICEOffer
-	tombstones map[string]map[string]time.Time
+	tombstones map[string]map[string]Tombstone
 	db         *sql.DB
+}
+
+type Tombstone struct {
+	PublicKey string
+	NodeName  string
+	Address   string
+	OnlineAt  time.Time
+	RemovedAt time.Time
+}
+
+func (r Registration) onlineAt() time.Time {
+	if !r.OnlineAt.IsZero() {
+		return r.OnlineAt
+	}
+	return r.Node.LastSeenAt
 }
 
 func newRegistry() *registry {
 	return &registry{
 		networks:   make(map[string]map[string]Registration),
 		iceOffers:  make(map[string]map[string]map[string]ICEOffer),
-		tombstones: make(map[string]map[string]time.Time),
+		tombstones: make(map[string]map[string]Tombstone),
 	}
 }
 
@@ -54,9 +70,12 @@ func (r *registry) upsertRegistrationLocked(networkID string, node Registration)
 		r.networks[networkID] = make(map[string]Registration)
 	}
 	if _, ok := r.tombstones[networkID]; !ok {
-		r.tombstones[networkID] = make(map[string]time.Time)
+		r.tombstones[networkID] = make(map[string]Tombstone)
 	}
-	if removedAt, ok := r.tombstones[networkID][node.Node.PublicKey]; ok && !node.Node.LastSeenAt.After(removedAt) {
+	if node.OnlineAt.IsZero() {
+		node.OnlineAt = node.Node.LastSeenAt
+	}
+	if tombstone, ok := r.tombstones[networkID][node.Node.PublicKey]; ok && !node.Node.LastSeenAt.After(tombstone.RemovedAt) {
 		peers, dirty := r.currentPeersLocked(networkID, node.Node.PublicKey)
 		return peers, false, dirty
 	}
@@ -68,6 +87,9 @@ func (r *registry) upsertRegistrationLocked(networkID string, node Registration)
 		if node.Node.LastSeenAt.Equal(existing.Node.LastSeenAt) && !node.ExpiresAt.After(existing.ExpiresAt) {
 			peers, dirty := r.currentPeersLocked(networkID, node.Node.PublicKey)
 			return peers, false, dirty
+		}
+		if !existing.OnlineAt.IsZero() {
+			node.OnlineAt = existing.OnlineAt
 		}
 	}
 	dirty := false
@@ -89,7 +111,13 @@ func (r *registry) currentPeersLocked(networkID, selfPublicKey string) ([]PeerLe
 	for publicKey, peer := range r.networks[networkID] {
 		if now.After(peer.ExpiresAt) {
 			delete(r.networks[networkID], publicKey)
-			if r.recordTombstoneLocked(networkID, publicKey, peer.ExpiresAt) {
+			if r.recordTombstoneLocked(networkID, Tombstone{
+				PublicKey: publicKey,
+				NodeName:  peer.Node.NodeName,
+				Address:   peer.Node.Address,
+				OnlineAt:  peer.onlineAt(),
+				RemovedAt: peer.ExpiresAt,
+			}) {
 				dirty = true
 			}
 			dirty = true
@@ -119,7 +147,13 @@ func (r *registry) cleanupLocked(expiredBefore, tombstoneBefore time.Time) bool 
 		for publicKey, peer := range peers {
 			if expiredBefore.After(peer.ExpiresAt) || expiredBefore.Equal(peer.ExpiresAt) {
 				delete(peers, publicKey)
-				if r.recordTombstoneLocked(networkID, publicKey, peer.ExpiresAt) {
+				if r.recordTombstoneLocked(networkID, Tombstone{
+					PublicKey: publicKey,
+					NodeName:  peer.Node.NodeName,
+					Address:   peer.Node.Address,
+					OnlineAt:  peer.onlineAt(),
+					RemovedAt: peer.ExpiresAt,
+				}) {
 					dirty = true
 				}
 				dirty = true
@@ -151,8 +185,8 @@ func (r *registry) cleanupLocked(expiredBefore, tombstoneBefore time.Time) bool 
 	}
 
 	for networkID, tombstones := range r.tombstones {
-		for publicKey, removedAt := range tombstones {
-			if removedAt.Before(tombstoneBefore) || removedAt.Equal(tombstoneBefore) {
+		for publicKey, tombstone := range tombstones {
+			if tombstone.RemovedAt.Before(tombstoneBefore) || tombstone.RemovedAt.Equal(tombstoneBefore) {
 				delete(tombstones, publicKey)
 				dirty = true
 			}
@@ -165,43 +199,69 @@ func (r *registry) cleanupLocked(expiredBefore, tombstoneBefore time.Time) bool 
 	return dirty
 }
 
-func (r *registry) remove(networkID, publicKey string, removedAt time.Time) {
+func (r *registry) remove(networkID, publicKey string, removedAt time.Time) Tombstone {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.removeLocked(networkID, publicKey, removedAt) {
+	tombstone, dirty := r.removeLocked(networkID, publicKey, removedAt)
+	if dirty {
 		r.logFlushErrorLocked("persist unregister state")
 	}
+	return tombstone
 }
 
-func (r *registry) removeLocked(networkID, publicKey string, removedAt time.Time) bool {
+func (r *registry) removeTombstone(networkID string, tombstone Tombstone) Tombstone {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	stored, dirty := r.removeTombstoneLocked(networkID, tombstone)
+	if dirty {
+		r.logFlushErrorLocked("persist unregister state")
+	}
+	return stored
+}
+
+func (r *registry) removeLocked(networkID, publicKey string, removedAt time.Time) (Tombstone, bool) {
+	return r.removeTombstoneLocked(networkID, Tombstone{PublicKey: publicKey, RemovedAt: removedAt})
+}
+
+func (r *registry) removeTombstoneLocked(networkID string, tombstone Tombstone) (Tombstone, bool) {
 	dirty := false
 	peers, ok := r.networks[networkID]
 	if !ok {
-		if r.recordTombstoneLocked(networkID, publicKey, removedAt) {
+		if r.recordTombstoneLocked(networkID, tombstone) {
 			dirty = true
 		}
 	} else {
-		if _, exists := peers[publicKey]; exists {
-			delete(peers, publicKey)
+		if existing, exists := peers[tombstone.PublicKey]; exists {
+			if tombstone.NodeName == "" {
+				tombstone.NodeName = existing.Node.NodeName
+			}
+			if tombstone.Address == "" {
+				tombstone.Address = existing.Node.Address
+			}
+			if tombstone.OnlineAt.IsZero() {
+				tombstone.OnlineAt = existing.onlineAt()
+			}
+			delete(peers, tombstone.PublicKey)
 			dirty = true
 		}
 		if len(peers) == 0 {
 			delete(r.networks, networkID)
 			dirty = true
 		}
-		if r.recordTombstoneLocked(networkID, publicKey, removedAt) {
+		if r.recordTombstoneLocked(networkID, tombstone) {
 			dirty = true
 		}
 	}
 
 	pairs, ok := r.iceOffers[networkID]
 	if !ok {
-		return dirty
+		return r.tombstones[networkID][tombstone.PublicKey], dirty
 	}
 	for pairID, offers := range pairs {
-		if _, exists := offers[publicKey]; exists {
-			delete(offers, publicKey)
+		if _, exists := offers[tombstone.PublicKey]; exists {
+			delete(offers, tombstone.PublicKey)
 			dirty = true
 		}
 		if len(offers) == 0 {
@@ -213,16 +273,42 @@ func (r *registry) removeLocked(networkID, publicKey string, removedAt time.Time
 		delete(r.iceOffers, networkID)
 		dirty = true
 	}
-	return dirty
+	return r.tombstones[networkID][tombstone.PublicKey], dirty
 }
 
-func (r *registry) recordTombstoneLocked(networkID, publicKey string, removedAt time.Time) bool {
+func (r *registry) recordTombstoneLocked(networkID string, tombstone Tombstone) bool {
 	if _, ok := r.tombstones[networkID]; !ok {
-		r.tombstones[networkID] = make(map[string]time.Time)
+		r.tombstones[networkID] = make(map[string]Tombstone)
 	}
-	if existing, ok := r.tombstones[networkID][publicKey]; !ok || removedAt.After(existing) {
-		r.tombstones[networkID][publicKey] = removedAt
+	existing, ok := r.tombstones[networkID][tombstone.PublicKey]
+	if !ok || tombstone.RemovedAt.After(existing.RemovedAt) {
+		if tombstone.NodeName == "" {
+			tombstone.NodeName = existing.NodeName
+		}
+		if tombstone.Address == "" {
+			tombstone.Address = existing.Address
+		}
+		if tombstone.OnlineAt.IsZero() {
+			tombstone.OnlineAt = existing.OnlineAt
+		}
+		r.tombstones[networkID][tombstone.PublicKey] = tombstone
 		return true
+	}
+	if tombstone.RemovedAt.Equal(existing.RemovedAt) {
+		updated := existing
+		if updated.NodeName == "" && tombstone.NodeName != "" {
+			updated.NodeName = tombstone.NodeName
+		}
+		if updated.Address == "" && tombstone.Address != "" {
+			updated.Address = tombstone.Address
+		}
+		if updated.OnlineAt.IsZero() && !tombstone.OnlineAt.IsZero() {
+			updated.OnlineAt = tombstone.OnlineAt
+		}
+		if updated != existing {
+			r.tombstones[networkID][tombstone.PublicKey] = updated
+			return true
+		}
 	}
 	return false
 }
@@ -310,15 +396,19 @@ func (r *registry) snapshot(networkID string) ClusterSnapshotResponse {
 		out.Registrations = append(out.Registrations, ReplicatedRegistration{
 			NetworkID: networkID,
 			Node:      registration.Node,
+			OnlineAt:  registration.OnlineAt,
 			ExpiresAt: registration.ExpiresAt,
 		})
 	}
 
-	for publicKey, removedAt := range r.tombstones[networkID] {
+	for publicKey, tombstone := range r.tombstones[networkID] {
 		out.Tombstones = append(out.Tombstones, ReplicatedTombstone{
 			NetworkID: networkID,
 			PublicKey: publicKey,
-			RemovedAt: removedAt,
+			NodeName:  tombstone.NodeName,
+			Address:   tombstone.Address,
+			OnlineAt:  tombstone.OnlineAt,
+			RemovedAt: tombstone.RemovedAt,
 		})
 	}
 
@@ -347,6 +437,7 @@ func (r *registry) applySnapshot(snapshot *ClusterSnapshotResponse) {
 		_, _, changed := r.upsertRegistrationLocked(snapshot.NetworkID, Registration{
 			NetworkID: snapshot.NetworkID,
 			Node:      registration.Node,
+			OnlineAt:  registration.OnlineAt,
 			ExpiresAt: registration.ExpiresAt,
 		})
 		if changed {
@@ -354,7 +445,14 @@ func (r *registry) applySnapshot(snapshot *ClusterSnapshotResponse) {
 		}
 	}
 	for _, tombstone := range snapshot.Tombstones {
-		if r.removeLocked(snapshot.NetworkID, tombstone.PublicKey, tombstone.RemovedAt) {
+		_, changed := r.removeTombstoneLocked(snapshot.NetworkID, Tombstone{
+			PublicKey: tombstone.PublicKey,
+			NodeName:  tombstone.NodeName,
+			Address:   tombstone.Address,
+			OnlineAt:  tombstone.OnlineAt,
+			RemovedAt: tombstone.RemovedAt,
+		})
+		if changed {
 			dirty = true
 		}
 	}
@@ -366,6 +464,69 @@ func (r *registry) applySnapshot(snapshot *ClusterSnapshotResponse) {
 	if dirty {
 		r.logFlushErrorLocked("persist replicated snapshot")
 	}
+}
+
+func (r *registry) listNodes(networkID string, now time.Time) []NodeView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	nodes := make([]NodeView, 0, len(r.networks[networkID])+len(r.tombstones[networkID]))
+	seen := make(map[string]struct{}, len(r.networks[networkID]))
+
+	for publicKey, registration := range r.networks[networkID] {
+		seen[publicKey] = struct{}{}
+		onlineAt := registration.onlineAt().UTC()
+		expiresAt := registration.ExpiresAt.UTC()
+		node := NodeView{
+			NodeName:  registration.Node.NodeName,
+			Address:   registration.Node.Address,
+			PublicKey: publicKey,
+			Status:    "online",
+			OnlineAt:  &onlineAt,
+			ExpiresAt: &expiresAt,
+		}
+		if now.After(registration.ExpiresAt) || now.Equal(registration.ExpiresAt) {
+			offlineAt := registration.ExpiresAt.UTC()
+			node.Status = "offline"
+			node.OfflineAt = &offlineAt
+		}
+		nodes = append(nodes, node)
+	}
+
+	for publicKey, tombstone := range r.tombstones[networkID] {
+		if _, ok := seen[publicKey]; ok {
+			continue
+		}
+		offlineAt := tombstone.RemovedAt.UTC()
+		onlineAt := tombstone.OnlineAt.UTC()
+		var onlineAtPtr *time.Time
+		if !tombstone.OnlineAt.IsZero() {
+			onlineAtPtr = &onlineAt
+		}
+		nodes = append(nodes, NodeView{
+			NodeName:  tombstone.NodeName,
+			Address:   tombstone.Address,
+			PublicKey: publicKey,
+			Status:    "offline",
+			OnlineAt:  onlineAtPtr,
+			OfflineAt: &offlineAt,
+		})
+	}
+
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Status != nodes[j].Status {
+			return nodes[i].Status == "online"
+		}
+		if nodes[i].NodeName != nodes[j].NodeName {
+			return nodes[i].NodeName < nodes[j].NodeName
+		}
+		if nodes[i].Address != nodes[j].Address {
+			return nodes[i].Address < nodes[j].Address
+		}
+		return nodes[i].PublicKey < nodes[j].PublicKey
+	})
+
+	return nodes
 }
 
 func (r *registry) logFlushErrorLocked(action string) {
@@ -410,6 +571,7 @@ func RunServer(ctx context.Context, cfg *config.Config) error {
 			ServerTime:  time.Now().UTC(),
 		})
 	})
+	registerNodeRoutes(mux, cfg, registry)
 
 	mux.HandleFunc(clusterRegisterPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -449,7 +611,13 @@ func RunServer(ctx context.Context, cfg *config.Config) error {
 			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
-		registry.remove(req.Tombstone.NetworkID, req.Tombstone.PublicKey, req.Tombstone.RemovedAt)
+		registry.removeTombstone(req.Tombstone.NetworkID, Tombstone{
+			PublicKey: req.Tombstone.PublicKey,
+			NodeName:  req.Tombstone.NodeName,
+			Address:   req.Tombstone.Address,
+			OnlineAt:  req.Tombstone.OnlineAt,
+			RemovedAt: req.Tombstone.RemovedAt,
+		})
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
@@ -540,6 +708,7 @@ func RunServer(ctx context.Context, cfg *config.Config) error {
 				EndpointCandidates: candidates,
 				LastSeenAt:         now,
 			},
+			OnlineAt:  now,
 			ExpiresAt: now.Add(cfg.ServerPeerTTL()),
 		}
 
@@ -581,11 +750,14 @@ func RunServer(ctx context.Context, cfg *config.Config) error {
 			CIDR: req.NetworkCIDR,
 		})
 		removedAt := time.Now().UTC()
-		registry.remove(networkID, req.PublicKey, removedAt)
+		tombstone := registry.remove(networkID, req.PublicKey, removedAt)
 		go replicator.replicateUnregister(context.Background(), ReplicatedTombstone{
 			NetworkID: networkID,
-			PublicKey: req.PublicKey,
-			RemovedAt: removedAt,
+			PublicKey: tombstone.PublicKey,
+			NodeName:  tombstone.NodeName,
+			Address:   tombstone.Address,
+			OnlineAt:  tombstone.OnlineAt,
+			RemovedAt: tombstone.RemovedAt,
 		})
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

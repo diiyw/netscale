@@ -25,12 +25,16 @@ const (
 type ReplicatedRegistration struct {
 	NetworkID string    `json:"network_id"`
 	Node      PeerLease `json:"node"`
+	OnlineAt  time.Time `json:"online_at,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
 type ReplicatedTombstone struct {
 	NetworkID string    `json:"network_id"`
 	PublicKey string    `json:"public_key"`
+	NodeName  string    `json:"node_name,omitempty"`
+	Address   string    `json:"address,omitempty"`
+	OnlineAt  time.Time `json:"online_at,omitempty"`
 	RemovedAt time.Time `json:"removed_at"`
 }
 
@@ -108,6 +112,7 @@ func (r *clusterReplicator) replicateRegistration(ctx context.Context, registrat
 		Registration: ReplicatedRegistration{
 			NetworkID: registration.NetworkID,
 			Node:      registration.Node,
+			OnlineAt:  registration.OnlineAt,
 			ExpiresAt: registration.ExpiresAt,
 		},
 	}

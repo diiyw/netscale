@@ -11,6 +11,7 @@ peer_ttl = "90s"
 cleanup_interval = "30s"
 read_header_timeout = "5s"
 state_db_path = "netscale-control.db"
+admin_password = ""
 tls_cert_file = ""
 tls_key_file = ""
 cluster_peers = []

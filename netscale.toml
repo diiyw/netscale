@@ -23,6 +23,8 @@ cleanup_interval = "30s"
 read_header_timeout = "5s"
 # 控制面状态数据库路径；用于重启后恢复注册表、tombstone 和 ICE offer。
 state_db_path = "netscale-control.db"
+# Web 节点面板访问密码。留空表示不启用密码保护；生产环境建议配置强密码。
+admin_password = ""
 # 同时配置证书和私钥时，控制面会启用 HTTPS；留空则使用 HTTP。
 tls_cert_file = ""
 tls_key_file = ""

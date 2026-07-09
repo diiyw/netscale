@@ -13,6 +13,7 @@
 - 控制面不再明文上传 `network.key`，而是使用带时间戳的 HMAC 请求签名
 - 控制面支持可选 HTTPS/TLS
 - 控制面状态会落到本地 SQLite，使用 `turso.tech/database/tursogo`，重启后可恢复注册表、tombstone 和 ICE offer
+- 控制面内置 Web 节点面板，可查看节点名称、IP、在线时间和离线时间
 - 接口地址和路由配置已实现 Linux、macOS、Windows 三个平台
 - 支持基于 mDNS 的内网控制面自动发现，并用共享密钥校验发现结果
 - 控制面协议已支持携带多份 endpoint candidate，为后续接入 ICE / WebRTC 打洞信令预留扩展位
@@ -63,6 +64,7 @@ peer_ttl = "90s"
 cleanup_interval = "30s"
 read_header_timeout = "5s"
 state_db_path = "netscale-control.db"
+admin_password = ""
 tls_cert_file = ""
 tls_key_file = ""
 cluster_peers = []
@@ -125,7 +127,38 @@ poll_interval = "500ms"
 - 自签名证书联调时，可以在客户端临时设置 `client.insecure_skip_verify = true`
 - mDNS 广播也会附带一个基于 `network.key` 的发现签名，客户端只接受能被同一把密钥验证的服务端
 - 控制面还提供 `/v1/health`，客户端会用它做入口探活和网络身份校验
+- 控制面还提供 `/admin/nodes` Web 面板和 `/v1/nodes` JSON 接口，用于查看当前网络节点列表；配置 `server.admin_password` 后需要输入正确密码才能读取
 - 控制面之间的集群同步也使用同一网络密钥做 HMAC 签名
+
+## Web 节点面板
+
+建议先在服务端配置访问密码：
+
+```toml
+[server]
+admin_password = "replace-with-a-strong-password"
+```
+
+服务端启动后，可以在浏览器打开：
+
+```text
+http://127.0.0.1:8080/admin/nodes
+```
+
+面板会展示每个节点的状态、名称、IP、在线时间和离线时间，并每 5 秒自动刷新。需要程序化读取时，也可以请求：
+
+```text
+GET /v1/nodes
+```
+
+如果配置了 `server.admin_password`，JSON 接口请求需要带密码：
+
+```bash
+curl -H 'X-Netscale-Admin-Password: replace-with-a-strong-password' \
+  http://127.0.0.1:8080/v1/nodes
+```
+
+也可以使用 Basic Auth，用户名可任意填写，服务端只校验密码。生产环境仍建议启用 HTTPS，避免面板密码被明文传输。
 
 ## 控制面集群
 

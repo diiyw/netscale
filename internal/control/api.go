@@ -17,6 +17,8 @@ const (
 	unregisterPath  = "/v1/unregister"
 	iceExchangePath = "/v1/ice/exchange"
 	healthPath      = "/v1/health"
+	nodesPath       = "/v1/nodes"
+	adminNodesPath  = "/admin/nodes"
 )
 
 type RegisterRequest struct {
@@ -84,6 +86,7 @@ type PeerLease struct {
 type Registration struct {
 	NetworkID string
 	Node      PeerLease
+	OnlineAt  time.Time
 	ExpiresAt time.Time
 }
 
@@ -102,6 +105,24 @@ type HealthResponse struct {
 	NetworkName string    `json:"network_name"`
 	NetworkCIDR string    `json:"network_cidr"`
 	ServerTime  time.Time `json:"server_time"`
+}
+
+type NodesResponse struct {
+	NetworkID   string     `json:"network_id"`
+	NetworkName string     `json:"network_name"`
+	NetworkCIDR string     `json:"network_cidr"`
+	GeneratedAt time.Time  `json:"generated_at"`
+	Nodes       []NodeView `json:"nodes"`
+}
+
+type NodeView struct {
+	NodeName  string     `json:"node_name"`
+	Address   string     `json:"address"`
+	PublicKey string     `json:"public_key"`
+	Status    string     `json:"status"`
+	OnlineAt  *time.Time `json:"online_at,omitempty"`
+	OfflineAt *time.Time `json:"offline_at,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 func NetworkID(cfg config.NetworkConfig) string {

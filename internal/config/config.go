@@ -46,6 +46,7 @@ type ServerConfig struct {
 	ReadHeaderTimeout         string `toml:"read_header_timeout"`
 	readHeaderTimeout         time.Duration
 	StateDBPath               string   `toml:"state_db_path"`
+	AdminPassword             string   `toml:"admin_password"`
 	TLSCertFile               string   `toml:"tls_cert_file"`
 	TLSKeyFile                string   `toml:"tls_key_file"`
 	ClusterPeers              []string `toml:"cluster_peers"`

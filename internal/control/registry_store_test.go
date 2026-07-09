@@ -96,6 +96,59 @@ func TestPersistentRegistryReloadsTombstones(t *testing.T) {
 	if len(peers) != 0 {
 		t.Fatalf("expected no peers when tombstone blocks stale registration, got %d", len(peers))
 	}
+
+	nodes := reloaded.listNodes(networkID, time.Now().UTC())
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 offline node after reload, got %d", len(nodes))
+	}
+	if nodes[0].Status != "offline" || nodes[0].OfflineAt == nil || !nodes[0].OfflineAt.Equal(removedAt) {
+		t.Fatalf("unexpected restored tombstone node: %+v", nodes[0])
+	}
+}
+
+func TestPersistentRegistryReloadsTombstoneMetadata(t *testing.T) {
+	cfg := loadServerConfigForTest(t, filepath.Join(t.TempDir(), "state.db"))
+	registry, err := newPersistentRegistry(cfg)
+	if err != nil {
+		t.Fatalf("newPersistentRegistry() error = %v", err)
+	}
+
+	networkID := NetworkID(cfg.Network)
+	now := time.Now().UTC()
+	registry.upsert(networkID, Registration{
+		NetworkID: networkID,
+		Node: PeerLease{
+			NodeName:   "node-a",
+			Address:    "10.50.0.2/32",
+			PublicKey:  "peer-a",
+			Endpoint:   "198.51.100.10:51820",
+			LastSeenAt: now,
+		},
+		ExpiresAt: now.Add(time.Minute),
+	})
+	registry.remove(networkID, "peer-a", now.Add(10*time.Second))
+	if err := registry.Close(); err != nil {
+		t.Fatalf("registry.Close() error = %v", err)
+	}
+
+	reloaded, err := newPersistentRegistry(cfg)
+	if err != nil {
+		t.Fatalf("reload newPersistentRegistry() error = %v", err)
+	}
+	defer func() {
+		_ = reloaded.Close()
+	}()
+
+	nodes := reloaded.listNodes(networkID, time.Now().UTC())
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node after reload, got %d", len(nodes))
+	}
+	if nodes[0].NodeName != "node-a" || nodes[0].Address != "10.50.0.2/32" {
+		t.Fatalf("unexpected tombstone metadata after reload: %+v", nodes[0])
+	}
+	if nodes[0].OnlineAt == nil || !nodes[0].OnlineAt.Equal(now) {
+		t.Fatalf("unexpected tombstone online time after reload: %+v", nodes[0].OnlineAt)
+	}
 }
 
 func TestPersistentRegistryReloadsICEOffers(t *testing.T) {
