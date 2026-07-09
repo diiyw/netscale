@@ -1,0 +1,38 @@
+mode = "both"
+
+[network]
+name = "demo-local-https"
+key = "demo-local-https-shared-secret"
+cidr = "10.89.0.0/24"
+
+[server]
+listen = ":18443"
+peer_ttl = "90s"
+cleanup_interval = "30s"
+read_header_timeout = "5s"
+tls_cert_file = ".tmp/certs/control.crt"
+tls_key_file = ".tmp/certs/control.key"
+cluster_peers = []
+cluster_sync_interval = "30s"
+cluster_insecure_skip_verify = false
+
+[client]
+node_name = "node-a"
+active_control_url = ""
+interface = "netscale-https-a"
+address = "10.89.0.2/32"
+routes = ["10.89.0.3/32"]
+listen_port = 51830
+private_key = "28b0a53a7886f94ba0cee92024ad81bb555cb7a2d06a03f0103ea6f7ddd77872"
+endpoint = "127.0.0.1:51830"
+insecure_skip_verify = true
+healthcheck_timeout = "2s"
+persistent_keepalive_seconds = 5
+register_interval = "5s"
+mtu = 1420
+
+[discovery]
+enabled = true
+service = "_netscale._tcp"
+domain = "local."
+browse_timeout = "5s"

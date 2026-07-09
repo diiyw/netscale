@@ -1,0 +1,7 @@
+.tmp/
+netscale
+netscale.exe
+*.test
+*.out
+coverage.out
+dist/

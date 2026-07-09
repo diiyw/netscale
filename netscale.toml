@@ -1,0 +1,88 @@
+# netscale 运行模式：
+# - "server"：只启动控制面服务端
+# - "client"：只启动 WireGuard 客户端节点
+# - "both"：同一个进程里同时启动控制面和客户端
+mode = "both"
+
+[network]
+# 网络名称，用于区分不同的 netscale 虚拟网络。
+name = "demo"
+# 共享密钥。所有加入同一网络的节点必须配置相同值；生产环境请替换为强随机字符串。
+key = "replace-with-your-shared-secret"
+# 虚拟网络地址段。客户端 address 应落在这个 CIDR 内。
+cidr = "10.88.0.0/24"
+
+[server]
+# 控制面监听地址。":8080" 会监听所有网卡的 8080 端口。
+listen = ":8080"
+# 节点注册信息的存活时间；超过该时间未续约会被视为离线。
+peer_ttl = "90s"
+# 服务端清理过期节点的周期。
+cleanup_interval = "30s"
+# HTTP 请求头读取超时。
+read_header_timeout = "5s"
+# 控制面状态数据库路径；用于重启后恢复注册表、tombstone 和 ICE offer。
+state_db_path = "netscale-control.db"
+# 同时配置证书和私钥时，控制面会启用 HTTPS；留空则使用 HTTP。
+tls_cert_file = ""
+tls_key_file = ""
+# 其它控制面入口，用于多控制面之间复制注册/注销/ICE offer 事件。
+cluster_peers = []
+# 控制面集群周期性同步快照的间隔。
+cluster_sync_interval = "30s"
+# 自签名证书联调时可临时设为 true；生产环境应保持 false。
+cluster_insecure_skip_verify = false
+
+[client]
+# 当前节点名称，同一网络内建议保持唯一。
+node_name = "node-a"
+# 当前激活的主控制面地址。mode = "both" 且留空时，会从 server.listen 自动推导本机地址。
+active_control_url = ""
+# 静态备用控制面地址列表；客户端会健康检查并按优先级尝试连接。
+control_urls = ["http://127.0.0.1:8080"]
+# 本机 WireGuard/TUN 接口名。
+interface = "netscale0"
+# 当前节点的虚拟 IP 地址，必须位于 network.cidr 内。
+address = "10.88.0.2/32"
+# 下发到本机的路由。为空时默认使用 network.cidr；同机多节点演示建议使用对端 /32。
+routes = ["10.88.0.0/24"]
+# WireGuard UDP 监听端口。
+listen_port = 51820
+# WireGuard 私钥，必须是 32 字节 hex；可用 `go run ./cmd/netscale keygen` 生成。
+private_key = "replace-with-hex-private-key"
+# 可公开访问的 WireGuard endpoint；留空时由控制面根据注册请求和 NAT 探测结果推断。
+endpoint = ""
+# 使用自签名控制面证书联调时可临时设为 true；生产环境应保持 false。
+insecure_skip_verify = false
+# 控制面健康检查超时。
+healthcheck_timeout = "2s"
+# WireGuard persistent keepalive 秒数；NAT 环境通常保留 25。
+persistent_keepalive_seconds = 25
+# 客户端向控制面注册和续约的间隔。
+register_interval = "20s"
+# WireGuard 接口 MTU。
+mtu = 1420
+
+[discovery]
+# 开启后，客户端在未配置 active_control_url 时会通过 mDNS 自动发现局域网控制面。
+enabled = false
+# mDNS 服务名，通常无需修改。
+service = "_netscale._tcp"
+# mDNS 域，通常为 local.。
+domain = "local."
+# mDNS 浏览超时。
+browse_timeout = "5s"
+
+[nat]
+# STUN 服务器列表；配置后客户端会收集 server-reflexive endpoint candidate。
+stun_servers = []
+# STUN candidate 收集超时。
+gather_timeout = "3s"
+
+[ice]
+# 开启后，客户端启动时会通过控制面交换 ICE offer 并做一次连通性预检。
+enabled = false
+# ICE 连通性检查总超时。
+connect_timeout = "8s"
+# 客户端轮询 ICE offer/answer 的间隔。
+poll_interval = "500ms"

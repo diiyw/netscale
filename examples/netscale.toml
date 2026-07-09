@@ -1,0 +1,49 @@
+mode = "both"
+
+[network]
+name = "demo"
+key = "replace-with-your-shared-secret"
+cidr = "10.88.0.0/24"
+
+[server]
+listen = ":8080"
+peer_ttl = "90s"
+cleanup_interval = "30s"
+read_header_timeout = "5s"
+state_db_path = "netscale-control.db"
+tls_cert_file = ""
+tls_key_file = ""
+cluster_peers = []
+cluster_sync_interval = "30s"
+cluster_insecure_skip_verify = false
+
+[client]
+node_name = "node-a"
+active_control_url = ""
+control_urls = ["http://127.0.0.1:8080"]
+interface = "netscale0"
+address = "10.88.0.2/32"
+routes = ["10.88.0.0/24"]
+listen_port = 51820
+private_key = "replace-with-hex-private-key"
+endpoint = ""
+insecure_skip_verify = false
+healthcheck_timeout = "2s"
+persistent_keepalive_seconds = 25
+register_interval = "20s"
+mtu = 1420
+
+[discovery]
+enabled = false
+service = "_netscale._tcp"
+domain = "local."
+browse_timeout = "5s"
+
+[nat]
+stun_servers = []
+gather_timeout = "3s"
+
+[ice]
+enabled = false
+connect_timeout = "8s"
+poll_interval = "500ms"

@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            goos: linux
+            goarch: amd64
+            binary: netscale
+            archive: tar.gz
+          - target: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            binary: netscale
+            archive: tar.gz
+          - target: darwin-amd64
+            goos: darwin
+            goarch: amd64
+            binary: netscale
+            archive: tar.gz
+          - target: windows-amd64
+            goos: windows
+            goarch: amd64
+            binary: netscale.exe
+            archive: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p "dist/${{ matrix.target }}/package"
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.target }}/package/${{ matrix.binary }}" ./cmd/netscale
+          cp README.md netscale.toml "dist/${{ matrix.target }}/package/"
+
+      - name: Create archive
+        working-directory: dist/${{ matrix.target }}/package
+        run: |
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            zip -9 -r "../netscale-${{ matrix.target }}.zip" .
+          else
+            tar -czf "../netscale-${{ matrix.target }}.tar.gz" .
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netscale-${{ matrix.target }}
+          path: |
+            dist/${{ matrix.target }}/netscale-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Automated release for $TAG"
+          gh release upload "$TAG" dist/* --clobber
