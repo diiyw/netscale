@@ -48,7 +48,7 @@ func ConfigureInterface(name string, mtu int, address string, routes []string) e
 		commands = append(commands, deleteArgs, addArgs)
 	}
 
-	for i, args := range commands {
+	for _, args := range commands {
 		cmd := exec.Command(args[0], args[1:]...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -57,9 +57,6 @@ func ConfigureInterface(name string, mtu int, address string, routes []string) e
 				continue
 			}
 			return fmt.Errorf("%s: %w: %s", args[0], err, string(output))
-		}
-		if i == 0 {
-			continue
 		}
 	}
 

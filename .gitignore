@@ -1,7 +1,11 @@
 .tmp/
-netscale
+/netscale
 netscale.exe
 *.test
 *.out
 coverage.out
 dist/
+dashboard/node_modules/
+dashboard/.wrangler/
+dashboard/.dev.vars
+dashboard/coverage/

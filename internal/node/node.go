@@ -5,243 +5,217 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
-	"strings"
-	"sync"
+	"sort"
 	"time"
 
-	"github.com/zhuoh/netscale/internal/config"
 	"github.com/zhuoh/netscale/internal/control"
-	"github.com/zhuoh/netscale/internal/discovery"
-	"github.com/zhuoh/netscale/internal/icepreflight"
 	"github.com/zhuoh/netscale/internal/nat"
+	"github.com/zhuoh/netscale/internal/state"
 	"github.com/zhuoh/netscale/internal/system"
-	"github.com/zhuoh/netscale/internal/wgkey"
 	"github.com/zhuoh/netscale/internal/wgruntime"
 )
 
-func Run(ctx context.Context, cfg *config.Config) error {
-	client, registration, err := connectControlPlane(ctx, cfg, "")
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
+const (
+	reconnectDelay       = 2 * time.Second
+	stunGatherTimeout    = 3 * time.Second
+	directConnectTimeout = 5 * time.Second
+)
+
+func Run(ctx context.Context, profile *state.Profile) error {
+	for {
+		if ctx.Err() != nil {
 			return nil
+		}
+		if err := runSession(ctx, profile); err != nil && ctx.Err() == nil {
+			var fatal permanentError
+			if errors.As(err, &fatal) {
+				return fatal.err
+			}
+			log.Printf("connection lost: %v; retrying in %s", err, reconnectDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(reconnectDelay):
+		}
+	}
+}
+
+type permanentError struct {
+	err error
+}
+
+func (e permanentError) Error() string {
+	return e.err.Error()
+}
+
+func runSession(ctx context.Context, profile *state.Profile) error {
+	candidates, err := nat.GatherEndpointCandidates(
+		ctx,
+		profile.STUNServers,
+		profile.Runtime.ListenPort,
+		stunGatherTimeout,
+	)
+	if err != nil {
+		log.Printf("STUN discovery degraded: %v", err)
+	}
+	session, welcome, err := control.Dial(ctx, profile, candidates)
+	if err != nil {
+		if errors.Is(err, control.ErrDeviceUnauthorized) {
+			return permanentError{err: fmt.Errorf("device authorization was revoked; run netscale up -reset")}
 		}
 		return err
 	}
-	defer func() {
-		unregisterBestEffort(client, cfg)
-	}()
+	defer session.Close()
 
-	if registration.AdvertisedEndpoint != "" && registration.AdvertisedEndpoint != registration.ObservedEndpoint {
-		log.Printf(
-			"registered with control plane, observed endpoint %s, advertised endpoint %s",
-			registration.ObservedEndpoint,
-			registration.AdvertisedEndpoint,
-		)
-	} else {
-		log.Printf("registered with control plane, observed endpoint %s", registration.ObservedEndpoint)
-	}
-
-	publicKey, err := wgkey.PublicHexFromPrivateHex(cfg.Client.PrivateKey)
+	runner, err := wgruntime.New(wgruntime.Config{
+		InterfaceName:       profile.Runtime.InterfaceName,
+		PrivateKey:          profile.PrivateKey,
+		ListenPort:          profile.Runtime.ListenPort,
+		MTU:                 profile.Runtime.MTU,
+		PersistentKeepalive: profile.Runtime.PersistentKeepalive,
+	}, session)
 	if err != nil {
-		return fmt.Errorf("derive public key: %w", err)
-	}
-	registration.Peers = icepreflight.ResolvePeerEndpoints(ctx, cfg, client, publicKey, registration.Peers)
-
-	runner, err := wgruntime.New(cfg)
-	if err != nil {
-		return err
+		return permanentError{err: err}
 	}
 	defer runner.Close()
 
-	if err := system.ConfigureInterface(cfg.Client.Interface, cfg.Client.MTU, cfg.Client.Address, cfg.ClientRoutes()); err != nil {
-		return fmt.Errorf("configure interface: %w", err)
+	if err := system.ConfigureInterface(
+		profile.Runtime.InterfaceName,
+		profile.Runtime.MTU,
+		profile.Node.Address,
+		[]string{profile.Network.CIDR},
+	); err != nil {
+		return permanentError{err: fmt.Errorf("configure interface: %w", err)}
 	}
 
-	if err := runner.ApplyPeers(registration.Peers); err != nil {
-		return err
+	peers := make(map[string]control.PeerLease, len(welcome.Peers))
+	for _, peer := range welcome.Peers {
+		if peer.Online {
+			peers[peer.PublicKey] = peer
+		}
+	}
+	if err := runner.ApplyPeers(peerList(peers)); err != nil {
+		return permanentError{err: err}
 	}
 	if err := runner.Up(); err != nil {
-		return err
+		return permanentError{err: err}
 	}
+	log.Printf("mesh is up on %s with %d peer(s)", profile.Runtime.InterfaceName, len(peers))
 
-	ticker := time.NewTicker(cfg.ClientRegisterInterval())
-	defer ticker.Stop()
+	fallback := make(chan string, 64)
+	timers := make(map[string]*time.Timer)
+	defer func() {
+		for _, timer := range timers {
+			timer.Stop()
+		}
+	}()
+	scheduleFallbacks(peers, timers, fallback)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
-			options := registerOptions(ctx, cfg)
-			registration, err := client.RegisterWithOptions(ctx, cfg, options)
-			if err != nil {
-				log.Printf("control plane refresh failed on %s: %v", cfg.Client.ActiveControlURL, err)
-				client, registration, err = connectControlPlane(ctx, cfg, cfg.Client.ActiveControlURL)
-				if err != nil {
-					log.Printf("control plane reconnect failed: %v", err)
-					continue
-				}
-				log.Printf("reconnected control plane via %s", cfg.Client.ActiveControlURL)
+		case err, ok := <-session.Done():
+			if !ok || err == nil {
+				return fmt.Errorf("control websocket closed")
 			}
-			if err := runner.ApplyPeers(registration.Peers); err != nil {
-				log.Printf("failed to apply peer update: %v", err)
+			return err
+		case event, ok := <-session.Events():
+			if !ok {
+				return fmt.Errorf("control event stream closed")
+			}
+			changedKey, changed := applyEvent(peers, event)
+			if event.Type == "error" {
+				log.Printf("control plane error: %s", event.Error)
+			}
+			if !changed {
 				continue
 			}
-			log.Printf("peer lease set refreshed, %d peer(s) currently registered", len(registration.Peers))
-		}
-	}
-}
-
-func connectControlPlane(ctx context.Context, cfg *config.Config, preferredURL string) (*control.Client, *control.RegisterResponse, error) {
-	retryEvery := 2 * time.Second
-	if interval := cfg.ClientRegisterInterval(); interval > 0 && interval < retryEvery {
-		retryEvery = interval
-	}
-
-	for {
-		candidates, discoveryErr := controlPlaneCandidates(ctx, cfg, preferredURL)
-		for _, candidate := range candidates {
-			cfg.Client.ActiveControlURL = candidate
-			client := control.NewClientForURL(cfg, candidate)
-			registration, err := client.RegisterWithOptions(ctx, cfg, registerOptions(ctx, cfg))
-			if err == nil {
-				return client, registration, nil
+			if err := runner.ApplyPeers(peerList(peers)); err != nil {
+				return permanentError{err: err}
 			}
-			log.Printf("control plane register failed via %s: %v", candidate, err)
-		}
-
-		if discoveryErr != nil {
-			log.Printf("control plane discovery failed, retrying in %s: %v", retryEvery, discoveryErr)
-		} else {
-			log.Printf("control plane unavailable, retrying in %s", retryEvery)
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-time.After(retryEvery):
+			if peer, exists := peers[changedKey]; exists {
+				scheduleFallback(peer, timers, fallback)
+			} else if timer := timers[changedKey]; timer != nil {
+				timer.Stop()
+				delete(timers, changedKey)
+			}
+		case publicKey := <-fallback:
+			delete(timers, publicKey)
+			if _, exists := peers[publicKey]; !exists || runner.HasHandshake(publicKey) {
+				continue
+			}
+			if err := runner.UseRelay(publicKey); err != nil {
+				log.Printf("relay fallback for %s failed: %v", shortKey(publicKey), err)
+				continue
+			}
+			log.Printf("peer %s switched to encrypted WebSocket relay", shortKey(publicKey))
 		}
 	}
 }
 
-func registerOptions(ctx context.Context, cfg *config.Config) control.RegisterOptions {
-	candidates, err := nat.GatherEndpointCandidates(ctx, cfg)
-	if err != nil {
-		log.Printf("STUN candidate gather degraded: %v", err)
-	}
-	if len(candidates) > 0 {
-		log.Printf("gathered %d STUN endpoint candidate(s)", len(candidates))
-	}
-	return control.RegisterOptions{
-		EndpointCandidates: candidates,
+func applyEvent(peers map[string]control.PeerLease, event control.Event) (string, bool) {
+	switch event.Type {
+	case "peer.upsert":
+		if !event.Peer.Online {
+			return event.Peer.PublicKey, false
+		}
+		peers[event.Peer.PublicKey] = event.Peer
+		return event.Peer.PublicKey, true
+	case "peer.offline", "peer.removed":
+		if _, exists := peers[event.PublicKey]; !exists {
+			return event.PublicKey, false
+		}
+		delete(peers, event.PublicKey)
+		return event.PublicKey, true
+	default:
+		return "", false
 	}
 }
 
-func unregisterBestEffort(client *control.Client, cfg *config.Config) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	if err := client.Unregister(ctx, cfg); err != nil {
-		log.Printf("control plane unregister skipped: %v", err)
+func peerList(peers map[string]control.PeerLease) []control.PeerLease {
+	keys := make([]string, 0, len(peers))
+	for publicKey := range peers {
+		keys = append(keys, publicKey)
 	}
-}
-
-func controlPlaneCandidates(ctx context.Context, cfg *config.Config, preferredURL string) ([]string, error) {
-	candidates := orderedCandidates(preferredURL, cfg.ControlURLCandidates())
-	if strings.TrimSpace(cfg.Client.ActiveControlURL) == "" && cfg.Discovery.Enabled {
-		controlURL, err := discovery.Resolve(ctx, cfg)
-		if err == nil {
-			log.Printf("discovered control plane via mDNS: %s", controlURL)
-			return prioritizeHealthyControlPlanes(ctx, cfg, orderedCandidates(controlURL, candidates)), nil
-		}
-		if len(candidates) > 0 {
-			log.Printf("mDNS discovery failed, falling back to static control URLs: %v", err)
-			return prioritizeHealthyControlPlanes(ctx, cfg, candidates), err
-		}
-		return nil, err
-	}
-	if strings.TrimSpace(preferredURL) == "" && cfg.Discovery.Enabled {
-		controlURL, err := discovery.Resolve(ctx, cfg)
-		if err == nil {
-			log.Printf("discovered control plane via mDNS: %s", controlURL)
-			return prioritizeHealthyControlPlanes(ctx, cfg, orderedCandidates(controlURL, candidates)), nil
-		}
-		if len(candidates) > 0 {
-			log.Printf("mDNS rediscovery failed, falling back to static control URLs: %v", err)
-			return prioritizeHealthyControlPlanes(ctx, cfg, candidates), err
-		}
-		return nil, err
-	}
-	return prioritizeHealthyControlPlanes(ctx, cfg, candidates), nil
-}
-
-func orderedCandidates(first string, rest []string) []string {
-	var out []string
-	if strings.TrimSpace(first) != "" {
-		out = append(out, strings.TrimSpace(first))
-	}
-	for _, candidate := range rest {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" || slices.Contains(out, candidate) {
-			continue
-		}
-		out = append(out, candidate)
+	sort.Strings(keys)
+	out := make([]control.PeerLease, 0, len(keys))
+	for _, publicKey := range keys {
+		out = append(out, peers[publicKey])
 	}
 	return out
 }
 
-func prioritizeHealthyControlPlanes(ctx context.Context, cfg *config.Config, candidates []string) []string {
-	if len(candidates) < 2 {
-		return candidates
+func scheduleFallbacks(
+	peers map[string]control.PeerLease,
+	timers map[string]*time.Timer,
+	fallback chan<- string,
+) {
+	for _, peer := range peers {
+		scheduleFallback(peer, timers, fallback)
 	}
+}
 
-	type result struct {
-		url     string
-		healthy bool
+func scheduleFallback(peer control.PeerLease, timers map[string]*time.Timer, fallback chan<- string) {
+	if timer := timers[peer.PublicKey]; timer != nil {
+		timer.Stop()
 	}
-
-	results := make(chan result, len(candidates))
-	var wg sync.WaitGroup
-
-	for _, candidate := range candidates {
-		wg.Add(1)
-		go func(candidate string) {
-			defer wg.Done()
-
-			healthCtx, cancel := context.WithTimeout(ctx, cfg.ClientHealthCheckTimeout())
-			defer cancel()
-
-			client := control.NewClientForURL(cfg, candidate)
-			_, err := client.Health(healthCtx, cfg)
-			results <- result{
-				url:     candidate,
-				healthy: err == nil,
-			}
-		}(candidate)
+	if peer.PreferredEndpoint() == "" {
+		return
 	}
-
-	wg.Wait()
-	close(results)
-
-	statusByURL := make(map[string]bool, len(candidates))
-	for result := range results {
-		statusByURL[result.url] = result.healthy
-	}
-
-	healthy := make([]string, 0, len(candidates))
-	unhealthy := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		if statusByURL[candidate] {
-			healthy = append(healthy, candidate)
-		} else {
-			unhealthy = append(unhealthy, candidate)
+	publicKey := peer.PublicKey
+	timers[publicKey] = time.AfterFunc(directConnectTimeout, func() {
+		select {
+		case fallback <- publicKey:
+		default:
 		}
-	}
+	})
+}
 
-	if len(healthy) > 0 && len(unhealthy) > 0 {
-		log.Printf("control plane health prioritized %d healthy and %d unhealthy endpoint(s)", len(healthy), len(unhealthy))
+func shortKey(publicKey string) string {
+	if len(publicKey) <= 12 {
+		return publicKey
 	}
-
-	return append(healthy, unhealthy...)
+	return publicKey[:12]
 }

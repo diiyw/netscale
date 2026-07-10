@@ -1,57 +1,24 @@
 package node
 
 import (
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/zhuoh/netscale/internal/config"
 	"github.com/zhuoh/netscale/internal/control"
 )
 
-func TestPrioritizeHealthyControlPlanes(t *testing.T) {
-	cfg := &config.Config{
-		Network: config.NetworkConfig{
-			Name: "demo",
-			Key:  "secret",
-			CIDR: "10.50.0.0/24",
-		},
-		Client: config.ClientConfig{
-			HealthCheckTimeout: "1s",
-		},
+func TestApplyEvent(t *testing.T) {
+	publicKey := strings.Repeat("a", 64)
+	peers := make(map[string]control.PeerLease)
+	key, changed := applyEvent(peers, control.Event{
+		Type: "peer.upsert",
+		Peer: control.PeerLease{PublicKey: publicKey, Address: "10.0.0.2/32", Online: true},
+	})
+	if !changed || key != publicKey || len(peers) != 1 {
+		t.Fatalf("upsert was not applied: %q %v %+v", key, changed, peers)
 	}
-
-	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(control.HealthResponse{
-			Status:      "ok",
-			NetworkID:   "wrong-network",
-			NetworkName: "other",
-			NetworkCIDR: "10.60.0.0/24",
-		})
-	}))
-	defer unhealthy.Close()
-
-	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(control.HealthResponse{
-			Status:      "ok",
-			NetworkID:   control.NetworkID(cfg.Network),
-			NetworkName: cfg.Network.Name,
-			NetworkCIDR: cfg.Network.CIDR,
-		})
-	}))
-	defer healthy.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	ordered := prioritizeHealthyControlPlanes(ctx, cfg, []string{unhealthy.URL, healthy.URL})
-	if len(ordered) != 2 {
-		t.Fatalf("unexpected candidate count %d", len(ordered))
-	}
-	if ordered[0] != healthy.URL {
-		t.Fatalf("expected healthy endpoint first, got %v", ordered)
+	_, changed = applyEvent(peers, control.Event{Type: "peer.offline", PublicKey: publicKey})
+	if !changed || len(peers) != 0 {
+		t.Fatalf("offline was not applied: %+v", peers)
 	}
 }

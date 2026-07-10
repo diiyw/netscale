@@ -3,15 +3,10 @@ package nat
 import (
 	"context"
 	"net"
-	"os"
-	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 
 	"github.com/pion/stun/v3"
-
-	"github.com/zhuoh/netscale/internal/config"
 )
 
 func TestGatherEndpointCandidates(t *testing.T) {
@@ -57,41 +52,15 @@ func TestGatherEndpointCandidates(t *testing.T) {
 		_, _ = server.WriteToUDP(response.Raw, addr)
 	}()
 
-	cfg := &config.Config{}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "netscale.toml")
-	content := `
-mode = "client"
-
-[network]
-name = "demo"
-key = "shared-secret"
-cidr = "10.88.0.0/24"
-
-[client]
-node_name = "node-a"
-active_control_url = "http://127.0.0.1:8080"
-interface = "netscale0"
-address = "10.88.0.2/32"
-listen_port = ` + strconv.Itoa(listenPort) + `
-private_key = "8859ecfd504fb26af5d64d9d6bd5aec349e6771ecf8ed02720ab09d8253a1377"
-
-[nat]
-stun_servers = ["` + server.LocalAddr().String() + `"]
-gather_timeout = "1s"
-`
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
-	cfg, err = config.Load(path)
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	candidates, err := GatherEndpointCandidates(ctx, cfg)
+	candidates, err := GatherEndpointCandidates(
+		ctx,
+		[]string{server.LocalAddr().String()},
+		listenPort,
+		time.Second,
+	)
 	if err != nil {
 		t.Fatalf("GatherEndpointCandidates() error = %v", err)
 	}

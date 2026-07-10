@@ -3,6 +3,7 @@ package wgkey
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -35,15 +36,28 @@ func IsPrivateKeyHex(value string) bool {
 	if err != nil {
 		return false
 	}
-
-	key := [32]byte(keyBytes)
-	clamp(&key)
-	return true
+	return !isZero(keyBytes)
 }
 
 func IsPublicKeyHex(value string) bool {
-	_, err := decode32(value)
-	return err == nil
+	key, err := decode32(value)
+	return err == nil && !isZero(key)
+}
+
+func SharedSecretHex(privateHex, publicHex string) (string, error) {
+	privateKey, err := decode32(privateHex)
+	if err != nil || isZero(privateKey) {
+		return "", fmt.Errorf("invalid private key")
+	}
+	publicKey, err := decode32(publicHex)
+	if err != nil || isZero(publicKey) {
+		return "", fmt.Errorf("invalid public key")
+	}
+	secret, err := curve25519.X25519(privateKey[:], publicKey[:])
+	if err != nil {
+		return "", fmt.Errorf("derive shared secret: %w", err)
+	}
+	return hex.EncodeToString(secret), nil
 }
 
 func clamp(key *[32]byte) {
@@ -62,4 +76,8 @@ func decode32(value string) ([32]byte, error) {
 	}
 	copy(out[:], raw)
 	return out, nil
+}
+
+func isZero(value [32]byte) bool {
+	return value == [32]byte{}
 }

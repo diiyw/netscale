@@ -11,14 +11,17 @@ import (
 
 	"github.com/pion/stun/v3"
 
-	"github.com/zhuoh/netscale/internal/config"
 	"github.com/zhuoh/netscale/internal/control"
 )
 
 const EndpointCandidateKindSTUN = "stun"
 
-func GatherEndpointCandidates(ctx context.Context, cfg *config.Config) ([]control.EndpointCandidate, error) {
-	servers := cfg.STUNServers()
+func GatherEndpointCandidates(
+	ctx context.Context,
+	servers []string,
+	listenPort int,
+	timeout time.Duration,
+) ([]control.EndpointCandidate, error) {
 	if len(servers) == 0 {
 		return nil, nil
 	}
@@ -29,18 +32,16 @@ func GatherEndpointCandidates(ctx context.Context, cfg *config.Config) ([]contro
 	)
 
 	for _, server := range servers {
-		candidate, err := gatherSTUNCandidate(ctx, server, cfg.Client.ListenPort, cfg.NATGatherTimeout())
+		candidate, err := gatherSTUNCandidate(ctx, server, listenPort, timeout)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", server, err))
 			continue
 		}
 		candidates = append(candidates, candidate)
+		break
 	}
 
-	candidates, err := control.NormalizeEndpointCandidates(candidates)
-	if err != nil {
-		return nil, err
-	}
+	candidates = deduplicateCandidates(candidates)
 	if len(candidates) == 0 && len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
@@ -48,6 +49,23 @@ func GatherEndpointCandidates(ctx context.Context, cfg *config.Config) ([]contro
 		return candidates, errors.Join(errs...)
 	}
 	return candidates, nil
+}
+
+func deduplicateCandidates(candidates []control.EndpointCandidate) []control.EndpointCandidate {
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]control.EndpointCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		candidate.Address = strings.TrimSpace(candidate.Address)
+		if candidate.Address == "" {
+			continue
+		}
+		if _, exists := seen[candidate.Address]; exists {
+			continue
+		}
+		seen[candidate.Address] = struct{}{}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 func gatherSTUNCandidate(ctx context.Context, rawServer string, listenPort int, timeout time.Duration) (control.EndpointCandidate, error) {
@@ -77,7 +95,7 @@ func gatherSTUNCandidate(ctx context.Context, rawServer string, listenPort int, 
 
 	buf := make([]byte, 1500)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, responseAddr, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return control.EndpointCandidate{}, ctx.Err()
@@ -88,6 +106,10 @@ func gatherSTUNCandidate(ctx context.Context, rawServer string, listenPort int, 
 		var message stun.Message
 		message.Raw = append(message.Raw[:0], buf[:n]...)
 		if err := message.Decode(); err != nil {
+			continue
+		}
+		sameServer := addr.IP.IsUnspecified() || responseAddr.IP.Equal(addr.IP)
+		if responseAddr.Port != addr.Port || !sameServer || message.TransactionID != request.TransactionID {
 			continue
 		}
 

@@ -10,6 +10,7 @@ import (
 func ConfigureInterface(name string, mtu int, address string, routes []string) error {
 	commands := [][]string{
 		{"ip", "link", "set", "dev", name, "mtu", fmt.Sprintf("%d", mtu), "up"},
+		{"ip", "address", "flush", "dev", name},
 		{"ip", "address", "replace", address, "dev", name},
 	}
 	for _, route := range routes {

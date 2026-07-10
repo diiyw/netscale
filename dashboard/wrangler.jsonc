@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "netscale-dashboard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-10",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NETWORK_DIRECTORY",
+        "class_name": "NetworkDirectory"
+      },
+      {
+        "name": "NETWORK_ROOMS",
+        "class_name": "NetworkRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NetworkDirectory", "NetworkRoom"]
+    }
+  ],
+  "vars": {
+    "LEASE_SECONDS": "90",
+    "MAX_RELAY_PACKET_BYTES": "65535",
+    "MAX_RELAY_BYTES_PER_MINUTE": "67108864",
+    "STUN_SERVERS": "stun.cloudflare.com:3478,stun.l.google.com:19302",
+    "DEFAULT_INTERFACE": "netscale0",
+    "LISTEN_PORT": "51820",
+    "MTU": "1420",
+    "KEEPALIVE_SECONDS": "25"
+  }
+}
