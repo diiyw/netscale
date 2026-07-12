@@ -1,6 +1,4 @@
 export interface Env {
-  NETWORK_DIRECTORY: DurableObjectNamespace;
-  NETWORK_ROOMS: DurableObjectNamespace;
   ADMIN_TOKEN?: string;
   LEASE_SECONDS?: string;
   MAX_RELAY_PACKET_BYTES?: string;
@@ -10,6 +8,10 @@ export interface Env {
   LISTEN_PORT?: string;
   MTU?: string;
   KEEPALIVE_SECONDS?: string;
+  HOST?: string;
+  PORT?: string;
+  DATA_FILE?: string;
+  PUBLIC_URL?: string;
 }
 
 export interface NetworkMetadata {
@@ -82,4 +84,16 @@ export interface PendingDeviceAuthorization {
   createdAt: string;
   expiresAt: string;
   result?: DeviceAuthorizationResult;
+}
+
+export interface StoredRoom {
+  meta: StoredNetwork;
+  nodes: Record<string, NodeRecord>;
+}
+
+export interface StoredState {
+  version: 1;
+  rooms: Record<string, StoredRoom>;
+  pendingDevices: Record<string, PendingDeviceAuthorization>;
+  userCodes: Record<string, string>;
 }

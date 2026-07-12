@@ -21,7 +21,7 @@ export function errorResponse(error: unknown): Response {
   if (error instanceof HttpError) {
     return json({ error: error.message }, error.status);
   }
-  console.error("unhandled worker error", error);
+  console.error("unhandled server error", error);
   return json({ error: "internal server error" }, 500);
 }
 
@@ -48,13 +48,4 @@ export function bearerToken(request: Request): string {
     return "";
   }
   return value.slice(7).trim();
-}
-
-export function internalRequest(request: Request, pathname: string, preserveSearch = false): Request {
-  const url = new URL(request.url);
-  url.pathname = pathname;
-  if (!preserveSearch) {
-    url.search = "";
-  }
-  return new Request(url, request);
 }

@@ -1,9 +1,10 @@
 import { constantTimeEqual, randomToken, sha256 } from "./crypto";
 import { NetworkDirectory } from "./directory";
-import { errorResponse, HttpError, internalRequest, json, readJson, bearerToken } from "./http";
+import { errorResponse, HttpError, json, readJson, bearerToken } from "./http";
 import { parseIPv4Cidr } from "./ip";
 import { normalizeNodeName, normalizePublicKey } from "./protocol";
-import { NetworkRoom } from "./room";
+import { NetworkRoom, RoomRegistry } from "./room";
+import { JsonStore } from "./store";
 import type {
   DeviceAuthorizationResult,
   Env,
@@ -12,26 +13,46 @@ import type {
   StoredNetwork,
 } from "./types";
 
-export { NetworkDirectory, NetworkRoom };
-
 const API_VERSION = "v1";
 const NETWORK_ID_PATTERN = "[0-9a-f-]{36}";
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    try {
-      return await route(request, env);
-    } catch (error) {
-      return errorResponse(error);
-    }
-  },
-} satisfies ExportedHandler<Env>;
+export interface Application {
+  readonly env: Env;
+  readonly directory: NetworkDirectory;
+  readonly rooms: RoomRegistry;
+  fetch(request: Request): Promise<Response>;
+}
 
-async function route(request: Request, env: Env): Promise<Response> {
+interface ApplicationContext {
+  env: Env;
+  directory: NetworkDirectory;
+  rooms: RoomRegistry;
+}
+
+export function createApplication(env: Env, store: JsonStore): Application {
+  const context: ApplicationContext = {
+    env,
+    directory: new NetworkDirectory(store),
+    rooms: new RoomRegistry(store, env),
+  };
+  return {
+    ...context,
+    async fetch(request: Request): Promise<Response> {
+      try {
+        return await route(request, context);
+      } catch (error) {
+        return errorResponse(error);
+      }
+    },
+  };
+}
+
+async function route(request: Request, context: ApplicationContext): Promise<Response> {
+  const { env } = context;
   const url = new URL(request.url);
   if (url.pathname === "/" && request.method === "GET") {
     return json({
-      service: "netscale-dashboard",
+      service: "netscale-control",
       api_version: API_VERSION,
       status: "ok",
     });
@@ -39,51 +60,51 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/v1/health" && request.method === "GET") {
     return json({
       status: "ok",
-      service: "netscale-dashboard",
+      service: "netscale-control",
       api_version: API_VERSION,
       stun_servers: stunServers(env),
     });
   }
   if (url.pathname === "/v1/device/start" && request.method === "POST") {
-    return startDeviceAuthorization(request, env);
+    return startDeviceAuthorization(request, context);
   }
   if (url.pathname === "/v1/device/token" && request.method === "POST") {
-    return pollDeviceAuthorization(request, env);
+    return pollDeviceAuthorization(request, context);
   }
   if (url.pathname === "/activate" && request.method === "GET") {
-    return showDeviceAuthorization(request, env);
+    return showDeviceAuthorization(request, context);
   }
   if (url.pathname === "/v1/device/authorize" && request.method === "POST") {
-    return authorizeDevice(request, env);
+    return authorizeDevice(request, context);
   }
 
   if (url.pathname.startsWith("/v1/admin/")) {
     requireAdmin(request, env);
-    return routeAdmin(request, env, url);
+    return routeAdmin(request, context, url);
   }
 
   const connectMatch = new RegExp(`^/v1/networks/(${NETWORK_ID_PATTERN})/connect$`, "u").exec(url.pathname);
   if (connectMatch?.[1] && request.method === "GET") {
-    return roomStub(env, connectMatch[1]).fetch(internalRequest(request, "/internal/connect", true));
+    throw new HttpError(426, "websocket upgrade required");
   }
 
   throw new HttpError(404, "route not found");
 }
 
-async function routeAdmin(request: Request, env: Env, url: URL): Promise<Response> {
+async function routeAdmin(request: Request, context: ApplicationContext, url: URL): Promise<Response> {
   if (url.pathname === "/v1/admin/networks" && request.method === "GET") {
-    return directoryStub(env).fetch("https://directory/internal/networks");
+    return directoryStub(context).fetch("https://directory/internal/networks");
   }
   if (url.pathname === "/v1/admin/networks" && request.method === "POST") {
-    return createNetwork(request, env);
+    return createNetwork(request, context);
   }
 
   const networkMatch = new RegExp(`^/v1/admin/networks/(${NETWORK_ID_PATTERN})$`, "u").exec(url.pathname);
   if (networkMatch?.[1] && request.method === "GET") {
-    return roomStub(env, networkMatch[1]).fetch("https://room/internal/snapshot");
+    return roomStub(context, networkMatch[1]).fetch("https://room/internal/snapshot");
   }
   if (networkMatch?.[1] && request.method === "DELETE") {
-    return deleteNetwork(env, networkMatch[1]);
+    return deleteNetwork(context, networkMatch[1]);
   }
 
   const rotateMatch = new RegExp(
@@ -91,7 +112,7 @@ async function routeAdmin(request: Request, env: Env, url: URL): Promise<Respons
     "u",
   ).exec(url.pathname);
   if (rotateMatch?.[1] && request.method === "POST") {
-    return rotateJoinToken(env, rotateMatch[1]);
+    return rotateJoinToken(context, rotateMatch[1]);
   }
 
   const revokeMatch = new RegExp(
@@ -99,7 +120,7 @@ async function routeAdmin(request: Request, env: Env, url: URL): Promise<Respons
     "u",
   ).exec(url.pathname);
   if (revokeMatch?.[1] && revokeMatch[2] && request.method === "DELETE") {
-    return roomStub(env, revokeMatch[1]).fetch(
+    return roomStub(context, revokeMatch[1]).fetch(
       new Request(`https://room/internal/nodes/${revokeMatch[2].toLowerCase()}`, { method: "DELETE" }),
     );
   }
@@ -107,7 +128,7 @@ async function routeAdmin(request: Request, env: Env, url: URL): Promise<Respons
   throw new HttpError(404, "route not found");
 }
 
-async function createNetwork(request: Request, env: Env): Promise<Response> {
+async function createNetwork(request: Request, context: ApplicationContext): Promise<Response> {
   const input = await readJson<{ name?: unknown; cidr?: unknown }>(request);
   const name = typeof input.name === "string" ? input.name.trim() : "";
   if (name.length === 0 || name.length > 128) {
@@ -129,7 +150,7 @@ async function createNetwork(request: Request, env: Env): Promise<Response> {
     updatedAt: now,
   };
 
-  const room = roomStub(env, networkId);
+  const room = roomStub(context, networkId);
   const initialized = await room.fetch("https://room/internal/initialize", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -139,11 +160,6 @@ async function createNetwork(request: Request, env: Env): Promise<Response> {
     return initialized;
   }
   const metadata = publicMetadata(stored);
-  const indexed = await putDirectoryNetwork(env, metadata);
-  if (!indexed.ok) {
-    await room.fetch("https://room/internal/delete", { method: "DELETE" });
-    return indexed;
-  }
 
   const publicURL = new URL(request.url);
   publicURL.protocol = publicURL.protocol === "https:" ? "wss:" : "ws:";
@@ -159,9 +175,9 @@ async function createNetwork(request: Request, env: Env): Promise<Response> {
   );
 }
 
-async function rotateJoinToken(env: Env, networkId: string): Promise<Response> {
+async function rotateJoinToken(context: ApplicationContext, networkId: string): Promise<Response> {
   const joinToken = randomToken();
-  const room = roomStub(env, networkId);
+  const room = roomStub(context, networkId);
   const response = await room.fetch("https://room/internal/rotate-join-token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -171,21 +187,17 @@ async function rotateJoinToken(env: Env, networkId: string): Promise<Response> {
     return response;
   }
   const payload = (await response.json()) as { network: NetworkMetadata };
-  const indexed = await putDirectoryNetwork(env, payload.network);
-  if (!indexed.ok) {
-    return indexed;
-  }
   return json({
     network: payload.network,
     invite_code: `${networkId}.${joinToken}`,
   });
 }
 
-async function startDeviceAuthorization(request: Request, env: Env): Promise<Response> {
+async function startDeviceAuthorization(request: Request, context: ApplicationContext): Promise<Response> {
   const input = await readJson<{ public_key?: unknown; node_name?: unknown }>(request);
   const publicKey = normalizePublicKey(input.public_key);
   const nodeName = normalizeNodeName(input.node_name);
-  const response = await directoryStub(env).fetch("https://directory/internal/device/start", {
+  const response = await directoryStub(context).fetch("https://directory/internal/device/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ publicKey, nodeName }),
@@ -208,21 +220,21 @@ async function startDeviceAuthorization(request: Request, env: Env): Promise<Res
   });
 }
 
-async function pollDeviceAuthorization(request: Request, env: Env): Promise<Response> {
+async function pollDeviceAuthorization(request: Request, context: ApplicationContext): Promise<Response> {
   const input = await readJson<{ device_code?: unknown }>(request);
-  return directoryStub(env).fetch("https://directory/internal/device/poll", {
+  return directoryStub(context).fetch("https://directory/internal/device/poll", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ deviceCode: input.device_code }),
   });
 }
 
-async function showDeviceAuthorization(request: Request, env: Env): Promise<Response> {
+async function showDeviceAuthorization(request: Request, context: ApplicationContext): Promise<Response> {
   const userCode = new URL(request.url).searchParams.get("user_code")?.trim().toUpperCase() ?? "";
   if (!userCode) {
     return authorizationPage({ error: "Missing device code." }, 400);
   }
-  const response = await directoryStub(env).fetch(
+  const response = await directoryStub(context).fetch(
     `https://directory/internal/device/request?user_code=${encodeURIComponent(userCode)}`,
   );
   if (!response.ok) {
@@ -244,12 +256,13 @@ async function showDeviceAuthorization(request: Request, env: Env): Promise<Resp
   });
 }
 
-async function authorizeDevice(request: Request, env: Env): Promise<Response> {
+async function authorizeDevice(request: Request, context: ApplicationContext): Promise<Response> {
+  const { env } = context;
   const form = await request.formData();
   const userCode = String(form.get("user_code") ?? "").trim().toUpperCase();
   const inviteCode = String(form.get("invite_code") ?? "").trim();
   try {
-    const pendingResponse = await directoryStub(env).fetch(
+    const pendingResponse = await directoryStub(context).fetch(
       `https://directory/internal/device/request?user_code=${encodeURIComponent(userCode)}`,
     );
     if (!pendingResponse.ok) {
@@ -260,7 +273,7 @@ async function authorizeDevice(request: Request, env: Env): Promise<Response> {
       node_name: string;
     };
     const { networkId, joinToken } = parseInviteCode(inviteCode);
-    const enrolled = await roomStub(env, networkId).fetch("https://room/internal/enroll", {
+    const enrolled = await roomStub(context, networkId).fetch("https://room/internal/enroll", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${joinToken}`,
@@ -300,7 +313,7 @@ async function authorizeDevice(request: Request, env: Env): Promise<Response> {
         persistent_keepalive_seconds: positiveInteger(env.KEEPALIVE_SECONDS, 25),
       },
     };
-    const completed = await directoryStub(env).fetch("https://directory/internal/device/complete", {
+    const completed = await directoryStub(context).fetch("https://directory/internal/device/complete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ userCode, result }),
@@ -315,18 +328,12 @@ async function authorizeDevice(request: Request, env: Env): Promise<Response> {
   }
 }
 
-async function deleteNetwork(env: Env, networkId: string): Promise<Response> {
-  const roomResponse = await roomStub(env, networkId).fetch("https://room/internal/delete", {
+async function deleteNetwork(context: ApplicationContext, networkId: string): Promise<Response> {
+  const roomResponse = await roomStub(context, networkId).fetch("https://room/internal/delete", {
     method: "DELETE",
   });
   if (!roomResponse.ok) {
     return roomResponse;
-  }
-  const directoryResponse = await directoryStub(env).fetch(`https://directory/internal/networks/${networkId}`, {
-    method: "DELETE",
-  });
-  if (!directoryResponse.ok) {
-    return directoryResponse;
   }
   return json({ status: "ok" });
 }
@@ -342,20 +349,12 @@ function requireAdmin(request: Request, env: Env): void {
   }
 }
 
-function directoryStub(env: Env): DurableObjectStub {
-  return env.NETWORK_DIRECTORY.get(env.NETWORK_DIRECTORY.idFromName("global"));
+function directoryStub(context: ApplicationContext): NetworkDirectory {
+  return context.directory;
 }
 
-function roomStub(env: Env, networkId: string): DurableObjectStub {
-  return env.NETWORK_ROOMS.get(env.NETWORK_ROOMS.idFromName(networkId));
-}
-
-function putDirectoryNetwork(env: Env, network: NetworkMetadata): Promise<Response> {
-  return directoryStub(env).fetch("https://directory/internal/networks", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(network),
-  });
+function roomStub(context: ApplicationContext, networkId: string): NetworkRoom {
+  return context.rooms.get(networkId);
 }
 
 function publicMetadata(network: StoredNetwork): NetworkMetadata {

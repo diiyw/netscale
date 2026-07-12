@@ -1,32 +1,20 @@
 import { randomToken, sha256 } from "./crypto";
 import { errorResponse, HttpError, json, readJson } from "./http";
-import type {
-  DeviceAuthorizationResult,
-  Env,
-  NetworkMetadata,
-  PendingDeviceAuthorization,
-} from "./types";
+import { JsonStore } from "./store";
+import type { DeviceAuthorizationResult, PendingDeviceAuthorization } from "./types";
 
-const NETWORK_KEY_PREFIX = "network:";
-const DEVICE_KEY_PREFIX = "device:";
-const USER_CODE_KEY_PREFIX = "user-code:";
 const DEVICE_AUTHORIZATION_TTL_MS = 10 * 60 * 1000;
 const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-export class NetworkDirectory implements DurableObject {
-  constructor(
-    private readonly ctx: DurableObjectState,
-    _env: Env,
-  ) {}
+export class NetworkDirectory {
+  constructor(private readonly store: JsonStore) {}
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
     try {
       const url = new URL(request.url);
       if (url.pathname === "/internal/networks" && request.method === "GET") {
-        return this.listNetworks();
-      }
-      if (url.pathname === "/internal/networks" && request.method === "PUT") {
-        return this.putNetwork(request);
+        return json({ networks: this.store.listNetworks() });
       }
       if (url.pathname === "/internal/device/start" && request.method === "POST") {
         return this.startDeviceAuthorization(request);
@@ -40,43 +28,10 @@ export class NetworkDirectory implements DurableObject {
       if (url.pathname === "/internal/device/poll" && request.method === "POST") {
         return this.pollDeviceAuthorization(request);
       }
-
-      const match = /^\/internal\/networks\/([0-9a-f-]+)$/u.exec(url.pathname);
-      if (match?.[1] && request.method === "DELETE") {
-        await this.ctx.storage.delete(`${NETWORK_KEY_PREFIX}${match[1]}`);
-        return json({ status: "ok" });
-      }
       throw new HttpError(404, "route not found");
     } catch (error) {
       return errorResponse(error);
     }
-  }
-
-  async alarm(): Promise<void> {
-    const now = Date.now();
-    const pending = await this.ctx.storage.list<PendingDeviceAuthorization>({ prefix: DEVICE_KEY_PREFIX });
-    for (const [key, authorization] of pending) {
-      if (Date.parse(authorization.expiresAt) > now) {
-        continue;
-      }
-      await this.ctx.storage.delete([key, `${USER_CODE_KEY_PREFIX}${authorization.userCode}`]);
-    }
-    await this.scheduleAuthorizationAlarm();
-  }
-
-  private async listNetworks(): Promise<Response> {
-    const stored = await this.ctx.storage.list<NetworkMetadata>({ prefix: NETWORK_KEY_PREFIX });
-    const networks = [...stored.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-    return json({ networks });
-  }
-
-  private async putNetwork(request: Request): Promise<Response> {
-    const network = await readJson<NetworkMetadata>(request);
-    if (!network.networkId || !network.name || !network.cidr || !network.createdAt || !network.updatedAt) {
-      throw new HttpError(400, "network metadata is incomplete");
-    }
-    await this.ctx.storage.put(`${NETWORK_KEY_PREFIX}${network.networkId}`, network);
-    return json({ network });
   }
 
   private async startDeviceAuthorization(request: Request): Promise<Response> {
@@ -86,7 +41,7 @@ export class NetworkDirectory implements DurableObject {
     }
     const deviceCode = randomToken();
     const deviceCodeHash = await sha256(deviceCode);
-    const userCode = await this.uniqueUserCode();
+    const userCode = this.uniqueUserCode();
     const now = Date.now();
     const pending: PendingDeviceAuthorization = {
       deviceCodeHash,
@@ -96,11 +51,7 @@ export class NetworkDirectory implements DurableObject {
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + DEVICE_AUTHORIZATION_TTL_MS).toISOString(),
     };
-    await this.ctx.storage.put({
-      [`${DEVICE_KEY_PREFIX}${deviceCodeHash}`]: pending,
-      [`${USER_CODE_KEY_PREFIX}${userCode}`]: deviceCodeHash,
-    });
-    await this.scheduleAuthorizationAlarm(Date.parse(pending.expiresAt));
+    await this.store.putPending(pending);
     return json({
       device_code: deviceCode,
       user_code: userCode,
@@ -130,7 +81,7 @@ export class NetworkDirectory implements DurableObject {
       throw new HttpError(409, "device authorization has already been completed");
     }
     pending.result = input.result;
-    await this.ctx.storage.put(`${DEVICE_KEY_PREFIX}${pending.deviceCodeHash}`, pending);
+    await this.store.putPending(pending);
     return json({ status: "approved" });
   }
 
@@ -140,42 +91,38 @@ export class NetworkDirectory implements DurableObject {
       throw new HttpError(400, "device_code is required");
     }
     const deviceCodeHash = await sha256(input.deviceCode);
-    const key = `${DEVICE_KEY_PREFIX}${deviceCodeHash}`;
-    const pending = await this.ctx.storage.get<PendingDeviceAuthorization>(key);
+    const pending = this.store.getPending(deviceCodeHash);
     if (!pending) {
       throw new HttpError(400, "device authorization is invalid or expired");
     }
     if (Date.parse(pending.expiresAt) <= Date.now()) {
-      await this.ctx.storage.delete([key, `${USER_CODE_KEY_PREFIX}${pending.userCode}`]);
+      await this.store.deletePending(deviceCodeHash, pending.userCode);
       throw new HttpError(400, "device authorization expired");
     }
     if (!pending.result) {
       return json({ status: "authorization_pending" }, 202);
     }
-    await this.ctx.storage.delete([key, `${USER_CODE_KEY_PREFIX}${pending.userCode}`]);
+    await this.store.deletePending(deviceCodeHash, pending.userCode);
     return json(pending.result);
   }
 
   private async pendingByUserCode(rawUserCode: string): Promise<PendingDeviceAuthorization> {
     const userCode = rawUserCode.trim().toUpperCase();
-    const deviceCodeHash = await this.ctx.storage.get<string>(`${USER_CODE_KEY_PREFIX}${userCode}`);
+    const deviceCodeHash = this.store.getDeviceHashByUserCode(userCode);
     if (!deviceCodeHash) {
       throw new HttpError(404, "device authorization request not found");
     }
-    const pending = await this.ctx.storage.get<PendingDeviceAuthorization>(`${DEVICE_KEY_PREFIX}${deviceCodeHash}`);
+    const pending = this.store.getPending(deviceCodeHash);
     if (!pending || Date.parse(pending.expiresAt) <= Date.now()) {
       if (pending) {
-        await this.ctx.storage.delete([
-          `${DEVICE_KEY_PREFIX}${deviceCodeHash}`,
-          `${USER_CODE_KEY_PREFIX}${userCode}`,
-        ]);
+        await this.store.deletePending(deviceCodeHash, userCode);
       }
       throw new HttpError(410, "device authorization request expired");
     }
     return pending;
   }
 
-  private async uniqueUserCode(): Promise<string> {
+  private uniqueUserCode(): string {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const random = crypto.getRandomValues(new Uint8Array(8));
       let code = "";
@@ -183,29 +130,10 @@ export class NetworkDirectory implements DurableObject {
         code += USER_CODE_ALPHABET[value % USER_CODE_ALPHABET.length];
       }
       const formatted = `${code.slice(0, 4)}-${code.slice(4)}`;
-      if (!(await this.ctx.storage.get(`${USER_CODE_KEY_PREFIX}${formatted}`))) {
+      if (!this.store.getDeviceHashByUserCode(formatted)) {
         return formatted;
       }
     }
     throw new HttpError(503, "unable to allocate a device authorization code");
-  }
-
-  private async scheduleAuthorizationAlarm(candidate?: number): Promise<void> {
-    let next = candidate;
-    if (next === undefined) {
-      const pending = await this.ctx.storage.list<PendingDeviceAuthorization>({ prefix: DEVICE_KEY_PREFIX });
-      next = [...pending.values()].reduce<number | undefined>((current, authorization) => {
-        const expiresAt = Date.parse(authorization.expiresAt);
-        return current === undefined || expiresAt < current ? expiresAt : current;
-      }, undefined);
-    }
-    if (next === undefined) {
-      await this.ctx.storage.deleteAlarm();
-      return;
-    }
-    const existing = await this.ctx.storage.getAlarm();
-    if (existing === null || existing <= Date.now() || next < existing) {
-      await this.ctx.storage.setAlarm(next);
-    }
   }
 }

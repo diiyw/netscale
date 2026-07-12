@@ -39,7 +39,7 @@ func run(args []string) error {
 func upCommand(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
-	controlURL := fs.String("control-url", envOr("NETSCALE_CONTROL_URL", defaultControlURL), "Worker control plane URL")
+	controlURL := fs.String("control-url", envOr("NETSCALE_CONTROL_URL", defaultControlURL), "control server URL")
 	statePath := fs.String("state", "", "local device state path")
 	nodeName := fs.String("name", "", "device name; defaults to hostname")
 	reset := fs.Bool("reset", false, "discard local authorization and enroll again")
@@ -78,7 +78,7 @@ Usage:
   netscale up
 
 Options:
-  -control-url URL  Worker control plane URL
+  -control-url URL  control server URL
   -name NAME        device name; defaults to hostname
   -reset            authorize this device again`
 }

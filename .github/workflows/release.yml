@@ -35,7 +35,7 @@ jobs:
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
-      - name: Test Worker
+      - name: Test control server
         working-directory: dashboard
         run: |
           npm ci

@@ -6,6 +6,6 @@ netscale.exe
 coverage.out
 dist/
 dashboard/node_modules/
-dashboard/.wrangler/
-dashboard/.dev.vars
+dashboard/data/
+dashboard/dist/
 dashboard/coverage/
