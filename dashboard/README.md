@@ -6,7 +6,7 @@
 
 在已安装 Docker Compose 的主机上运行[一键安装脚本](../README.md#一键安装)，并在菜单中选择 Dashboard。默认部署目录为 `./netscale-dashboard`，管理令牌保存在该目录的 `data/.env`。选择 Caddy 时，脚本会生成 `docker-compose.https.yaml`，证书存放在 `data/caddy/`。
 
-重新运行脚本并选择原部署目录即可更新。备份时先进入部署目录，执行 `docker compose stop`，复制 `data/` 和部署用的 Compose 文件，再执行 `docker compose up -d`。如启用了脚本配置的 Caddy，手动执行 Compose 命令时需加上 `-f docker-compose.yaml -f docker-compose.https.yaml`。
+重新运行脚本并选择原部署目录即可更新。默认镜像无法拉取时，脚本会下载公开源码并在本机用 Docker 构建。备份时先进入部署目录，执行 `docker compose stop`，复制 `data/` 和部署用的 Compose 文件，再执行 `docker compose start`。如启用了脚本配置的 Caddy，手动执行 Compose 命令时需加上 `-f docker-compose.yaml -f docker-compose.https.yaml`。
 
 ### 手动部署
 

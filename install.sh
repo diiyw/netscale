@@ -171,6 +171,32 @@ offer_initial_network() {
   done
 }
 
+start_dashboard() {
+  local image
+  if ! "${compose[@]}" pull; then
+    image=$("${compose[@]}" config --images netscale-dashboard)
+    [[ $image == "ghcr.io/$release_repo-dashboard:latest" ]] ||
+      fail "Could not pull the configured Dashboard image."
+
+    printf '%s\n' 'Building the Dashboard from public source.'
+    curl -fsSL --retry 3 -o "$work_dir/source.tar.gz" \
+      "https://codeload.github.com/$release_repo/tar.gz/refs/heads/main"
+    mkdir "$work_dir/source"
+    tar -xzf "$work_dir/source.tar.gz" --strip-components=1 -C "$work_dir/source"
+    cat > "$work_dir/docker-compose.build.yaml" <<EOF
+services:
+  netscale-dashboard:
+    build:
+      context: $work_dir/source
+      dockerfile: dashboard/Dockerfile
+EOF
+    local build_compose=("${compose[@]}" -f "$work_dir/docker-compose.build.yaml")
+    "${build_compose[@]}" build netscale-dashboard
+    "${build_compose[@]}" pull --ignore-buildable
+  fi
+  "${compose[@]}" up -d --pull never
+}
+
 install_dashboard() (
   destination=$1
   compose=(docker compose -f docker-compose.yaml)
@@ -196,8 +222,7 @@ install_dashboard() (
   if [[ -f docker-compose.https.yaml ]]; then
     compose+=(-f docker-compose.https.yaml)
   fi
-  "${compose[@]}" pull
-  "${compose[@]}" up -d
+  start_dashboard
   if "$interactive"; then
     address=$("${compose[@]}" port netscale-dashboard 8787)
     local_url="http://$address"
