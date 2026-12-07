@@ -7,6 +7,7 @@ on:
     tags:
       - "**"
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -230,6 +231,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: netscale-*
           merge-multiple: true
 
       - name: Include installer and Compose configuration
