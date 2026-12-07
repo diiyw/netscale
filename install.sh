@@ -19,14 +19,9 @@ fail() {
 }
 
 download() {
-  if command -v gh >/dev/null && gh auth token --hostname github.com >/dev/null 2>&1; then
-    gh release download --repo "$release_repo" --pattern "$1" --output "$2"
-    return
-  fi
-
   curl --fail --silent --show-error --location --retry 3 \
     --output "$2" "$release_assets/$1" ||
-    fail "Could not download $1. For private releases, run gh auth login --hostname github.com and try again."
+    fail "Could not download $1 from GitHub Releases."
 }
 
 ask() {
@@ -152,28 +147,6 @@ EOF
   mv -n -- "$work_dir/docker-compose.https.yaml" docker-compose.https.yaml
 }
 
-pull_dashboard() {
-  local registry_user
-  printf '%s\n' 'Pulling container images...'
-  if "${compose[@]}" pull 2>"$work_dir/pull.log"; then
-    return
-  fi
-  cat "$work_dir/pull.log" >&2
-  if ! grep -Eiq 'ghcr\.io.*denied|pull access denied|unauthorized|authentication required' "$work_dir/pull.log"; then
-    return 1
-  fi
-  if ! "$interactive"; then
-    fail "If the GHCR image is private, run docker login ghcr.io and try again."
-  fi
-
-  ask 'GitHub username for GHCR (Enter to exit): '
-  registry_user=$reply
-  [[ -n $registry_user ]] || fail "Image pull requires registry access."
-  printf '%s\n' 'At the Docker password prompt, enter a GitHub classic token with read:packages.' >&3
-  docker login ghcr.io --username "$registry_user" <&3 >&3
-  "${compose[@]}" pull
-}
-
 offer_initial_network() {
   local local_url=$1 admin_token networks cidr response invite_code
   admin_token=$("${compose[@]}" exec -T netscale-dashboard sh -c 'printf "%s" "$ADMIN_TOKEN"')
@@ -223,7 +196,7 @@ install_dashboard() (
   if [[ -f docker-compose.https.yaml ]]; then
     compose+=(-f docker-compose.https.yaml)
   fi
-  pull_dashboard
+  "${compose[@]}" pull
   "${compose[@]}" up -d
   if "$interactive"; then
     address=$("${compose[@]}" port netscale-dashboard 8787)

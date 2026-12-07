@@ -4,18 +4,16 @@
 
 ## 一键安装
 
-先安装 GitHub CLI。仓库为私有仓库，首次使用请运行 `gh auth login --hostname github.com`。在 Bash 终端运行以下命令。Windows 使用 Git Bash。
+在终端运行以下命令打开安装菜单。Windows 使用 Git Bash。
 
 ```bash
-gh api -H 'Accept: application/vnd.github.raw+json' repos/diiyw/netscale/contents/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/diiyw/netscale/main/install.sh | bash
 ```
 
 已有源码时，从仓库根目录运行 `bash install.sh` 即可打开相同的菜单。
 
 - 选 `1` 部署 Dashboard。服务器需要 Docker 和 Compose 插件。脚本会生成管理令牌、启动服务，并在首次组网时提示创建邀请码。填入 `https://你的域名` 后可让脚本部署 Caddy。使用此选项前，将域名指向服务器，并开放 TCP 80 和 443。留空可在服务器本机访问，已有反向代理时可填入外部 URL 并跳过 Caddy。
 - 选 `2` 安装客户端。脚本会下载对应系统和架构的版本。填入 Dashboard 的控制地址后会启动客户端。在打开的网页上填入邀请码即可入网。Windows 上请从管理员 Git Bash 启动客户端。
-
-如果 GHCR 要求认证，按提示输入有镜像读取权限的 GitHub 用户名和带 `read:packages` 权限的 classic token。 [GitHub Container Registry 认证说明](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-with-a-personal-access-token-classic)
 
 更新时重新运行安装命令，选择相同的组件和目录。Dashboard 的配置和数据库保存在部署目录的 `data/` 中。 [手动部署、备份和管理](dashboard/README.md#docker-compose-部署)
 
