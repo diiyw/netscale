@@ -1,0 +1,14 @@
+services:
+  netscale-dashboard:
+    image: ${NETSCALE_IMAGE:-ghcr.io/diiyw/netscale-dashboard:latest}
+    restart: unless-stopped
+    env_file:
+      - ./data/.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      DATA_FILE: /data/netscale.db
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    volumes:
+      - ./data/state:/data

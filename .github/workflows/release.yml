@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - "*"
+      - "**"
   pull_request:
 
 permissions:
@@ -19,58 +19,93 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Check installer syntax
+        run: bash -n install.sh
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
 
-      - name: Test
+      - name: Test client and control server
         run: go test ./...
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: dashboard/package-lock.json
+  container:
+    name: Publish control server container
+    needs: test
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Test control server
-        working-directory: dashboard
-        run: |
-          npm ci
-          npm run check
-          npm test
+      - name: Set up Docker emulation
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-dashboard
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=tag
+
+      - name: Build and push control server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./dashboard/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
     needs: test
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') && !github.event.deleted
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: linux-amd64
-            goos: linux
-            goarch: amd64
-            binary: netscale
-            archive: tar.gz
-          - target: darwin-arm64
-            goos: darwin
-            goarch: arm64
-            binary: netscale
-            archive: tar.gz
-          - target: darwin-amd64
-            goos: darwin
-            goarch: amd64
-            binary: netscale
-            archive: tar.gz
-          - target: windows-amd64
-            goos: windows
-            goarch: amd64
-            binary: netscale.exe
-            archive: zip
+          - os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: darwin
+            arch: arm64
+            runner: macos-15
+          - os: windows
+            arch: amd64
+            runner: windows-2025
+          - os: windows
+            arch: arm64
+            runner: windows-11-arm
+    env:
+      TARGET: ${{ matrix.os }}-${{ matrix.arch }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -79,58 +114,138 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          architecture: ${{ matrix.arch }}
 
-      - name: Build binary
+      - name: Build executables and smoke-test the control server
+        shell: pwsh
         env:
           CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
           DEFAULT_CONTROL_URL: ${{ vars.NETSCALE_CONTROL_URL }}
         run: |
-          mkdir -p "dist/${{ matrix.target }}/package"
-          LDFLAGS="-s -w"
-          if [ -n "$DEFAULT_CONTROL_URL" ]; then
-            LDFLAGS="$LDFLAGS -X main.defaultControlURL=$DEFAULT_CONTROL_URL"
-          fi
-          go build -trimpath -ldflags="$LDFLAGS" -o "dist/${{ matrix.target }}/package/${{ matrix.binary }}" ./cmd/netscale
-          cp README.md "dist/${{ matrix.target }}/package/"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $extension = if ($IsWindows) { ".exe" } else { "" }
+          $packageDir = "dist/package"
+          New-Item -ItemType Directory -Path $packageDir | Out-Null
+
+          $ldflags = "-s -w"
+          if ($env:DEFAULT_CONTROL_URL) {
+            $ldflags += " -X main.defaultControlURL=$env:DEFAULT_CONTROL_URL"
+          }
+          go build -trimpath -ldflags $ldflags -o "$packageDir/netscale$extension" ./cmd/netscale
+          go build -trimpath -ldflags "-s -w" -o "$packageDir/netscale-dashboard$extension" ./cmd/netscale-dashboard
+
+          $tempDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "netscale-smoke")
+          $env:DATA_FILE = Join-Path $tempDir.FullName "netscale.db"
+          $env:HOST = "127.0.0.1"
+          $env:PORT = "18787"
+          $env:PUBLIC_URL = ""
+          $control = Start-Process -FilePath "$packageDir/netscale-dashboard$extension" -PassThru
+          try {
+            $baseURL = "http://127.0.0.1:18787"
+            $healthy = $false
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              if ($control.HasExited) {
+                throw "Control server exited with code $($control.ExitCode)"
+              }
+              try {
+                $health = Invoke-RestMethod "$baseURL/v1/health" -TimeoutSec 1
+                if ($health.service -eq "netscale-dashboard") {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            if (!$healthy) {
+              throw "Control server did not become healthy"
+            }
+
+            $device = Invoke-RestMethod "$baseURL/v1/device/start" -Method Post -ContentType "application/json" -Body (
+              @{ public_key = "ab" * 32; node_name = "Release test" } | ConvertTo-Json
+            )
+            $page = Invoke-WebRequest $device.verification_uri_complete
+            if ($page.Content -notmatch 'id="invite_code"') {
+              throw "Device authorization form is missing"
+            }
+          } finally {
+            if (!$control.HasExited) {
+              Stop-Process -Id $control.Id
+              $control.WaitForExit()
+            }
+            Remove-Item -Recurse -Force $tempDir.FullName
+          }
+
+          New-Item -ItemType Directory -Path "$packageDir/dashboard" | Out-Null
+          Copy-Item README.md $packageDir
+          Copy-Item dashboard/README.md "$packageDir/dashboard"
+
+      - name: Include the Windows tunnel driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINTUN_ARCH: ${{ matrix.arch }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          $directory = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $archive
+          $sha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash -ne $sha256) {
+            throw "Wintun archive checksum mismatch"
+          }
+          Expand-Archive -Path $archive -DestinationPath $directory
+          Copy-Item "$directory/wintun/bin/$env:WINTUN_ARCH/wintun.dll" "dist/package/"
+          Copy-Item "$directory/wintun/LICENSE.txt" "dist/package/LICENSE-Wintun.txt"
 
       - name: Create archive
-        working-directory: dist/${{ matrix.target }}/package
+        shell: pwsh
         run: |
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            zip -9 -r "../netscale-${{ matrix.target }}.zip" .
-          else
-            tar -czf "../netscale-${{ matrix.target }}.tar.gz" .
-          fi
+          $archive = "dist/netscale-$env:TARGET"
+          if ($IsWindows) {
+            Compress-Archive -Path "dist/package/*" -DestinationPath "$archive.zip"
+          } else {
+            tar -czf "$archive.tar.gz" -C dist/package .
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: netscale-${{ matrix.target }}
-          path: |
-            dist/${{ matrix.target }}/netscale-${{ matrix.target }}.*
+          name: netscale-${{ env.TARGET }}
+          path: dist/netscale-${{ env.TARGET }}.*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Include installer and Compose configuration
+        run: |
+          cp install.sh dashboard/docker-compose.yaml dist/
+          cp dashboard/.env.example dist/dashboard.env.example
+
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Automated release for $TAG"
-          gh release upload "$TAG" dist/* --clobber
+          if gh release view -- "$TAG" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$TAG" dist/*
+          else
+            gh release create --verify-tag --title "$TAG" \
+              --notes "Automated release for $TAG" -- "$TAG" dist/*
+          fi

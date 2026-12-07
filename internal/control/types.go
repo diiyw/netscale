@@ -40,9 +40,16 @@ type Event struct {
 	Error     string
 }
 
+type NetworkMetadata struct {
+	ID   string `json:"networkId"`
+	Name string `json:"name"`
+	CIDR string `json:"cidr"`
+}
+
 type Welcome struct {
-	Type         string      `json:"type"`
-	Self         PeerLease   `json:"self"`
-	Peers        []PeerLease `json:"peers"`
-	LeaseSeconds int         `json:"lease_seconds"`
+	Type         string          `json:"type"`
+	Network      NetworkMetadata `json:"network"`
+	Self         PeerLease       `json:"self"`
+	Peers        []PeerLease     `json:"peers"`
+	LeaseSeconds int             `json:"lease_seconds"`
 }

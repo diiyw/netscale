@@ -31,15 +31,11 @@ type deviceStartResponse struct {
 }
 
 type deviceConfiguration struct {
-	ControlURL   string `json:"control_url"`
-	WebSocketURL string `json:"websocket_url"`
-	DeviceToken  string `json:"device_token"`
-	Network      struct {
-		ID   string `json:"networkId"`
-		Name string `json:"name"`
-		CIDR string `json:"cidr"`
-	} `json:"network"`
-	Node struct {
+	ControlURL   string          `json:"control_url"`
+	WebSocketURL string          `json:"websocket_url"`
+	DeviceToken  string          `json:"device_token"`
+	Network      NetworkMetadata `json:"network"`
+	Node         struct {
 		Name      string `json:"node_name"`
 		PublicKey string `json:"public_key"`
 		Address   string `json:"address"`

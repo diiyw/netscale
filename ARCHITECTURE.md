@@ -6,13 +6,13 @@ flowchart LR
     Browser["用户浏览器<br/>设备授权页"]
     STUN["外部 STUN 服务<br/>发现公网 UDP endpoint"]
 
-    subgraph Control["自托管控制服务 · Node.js / TypeScript"]
+    subgraph Control["自托管控制服务 · Go"]
         HTTP["HTTP / WebSocket Server<br/>反向代理后提供 HTTPS / WSS"]
-        Router["Application Router<br/>健康检查、管理 API、设备授权"]
-        Directory["NetworkDirectory<br/>待授权设备与用户码"]
-        Rooms["RoomRegistry / NetworkRoom<br/>地址分配、在线租约、Peer 广播"]
+        Router["net/http 路由<br/>健康检查、管理 API、设备授权"]
+        Directory["设备授权<br/>待授权设备与用户码"]
+        Rooms["网络与节点会话<br/>地址分配、在线租约、Peer 广播"]
         Relay["WebSocket Relay<br/>只转发 WireGuard 加密包"]
-        Store[("JsonStore<br/>/data/netscale.json")]
+        Store[("SQLite<br/>/data/netscale.db")]
 
         HTTP --> Router
         HTTP --> Rooms
@@ -77,5 +77,5 @@ flowchart LR
 
 - 控制面：设备授权、虚拟 IP 分配、在线租约、Peer 发现和 endpoint 更新通过 HTTP/WSS 完成。
 - 数据面：优先使用节点间 UDP P2P；5 秒内没有 WireGuard 握手时，客户端把该 Peer 切换到 WebSocket Relay。
-- 安全边界：WireGuard 私钥只写入客户端本地 `state.json`；控制服务保存公钥和令牌哈希，只能看到并转发加密后的 WireGuard 包。
-- 持久化：当前控制服务使用单个 JSON 文件持久化网络、节点和待授权请求；在线 WebSocket 会话保存在进程内存中。
+- 安全边界：WireGuard 私钥只写入客户端本地 `state.json`；控制服务使用 SQLite 保存公钥和令牌哈希，只能看到并转发加密后的 WireGuard 包。
+- 持久化：控制服务在 SQLite 中保存网络、节点和待授权请求。在线 WebSocket 会话保存在进程内存中。

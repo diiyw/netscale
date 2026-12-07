@@ -1,0 +1,13 @@
+**
+!go.mod
+!go.sum
+!cmd/
+!cmd/netscale-dashboard/
+!cmd/netscale-dashboard/main.go
+!internal/
+!internal/**
+!dashboard/
+!dashboard/web.go
+!dashboard/web/
+!dashboard/web/**
+!dashboard/docker-entrypoint.sh

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -67,6 +68,10 @@ func runSession(ctx context.Context, profile *state.Profile) error {
 		return err
 	}
 	defer session.Close()
+	address, cidr, err := sessionNetwork(profile, welcome)
+	if err != nil {
+		return err
+	}
 
 	runner, err := wgruntime.New(wgruntime.Config{
 		InterfaceName:       profile.Runtime.InterfaceName,
@@ -83,8 +88,8 @@ func runSession(ctx context.Context, profile *state.Profile) error {
 	if err := system.ConfigureInterface(
 		profile.Runtime.InterfaceName,
 		profile.Runtime.MTU,
-		profile.Node.Address,
-		[]string{profile.Network.CIDR},
+		address,
+		[]string{cidr},
 	); err != nil {
 		return permanentError{err: fmt.Errorf("configure interface: %w", err)}
 	}
@@ -153,6 +158,25 @@ func runSession(ctx context.Context, profile *state.Profile) error {
 			log.Printf("peer %s switched to encrypted WebSocket relay", shortKey(publicKey))
 		}
 	}
+}
+
+func sessionNetwork(profile *state.Profile, welcome control.Welcome) (address, cidr string, err error) {
+	address, cidr = welcome.Self.Address, welcome.Network.CIDR
+	if address == "" && cidr == "" {
+		return profile.Node.Address, profile.Network.CIDR, nil
+	}
+	network, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return "", "", fmt.Errorf("control welcome network CIDR: %w", err)
+	}
+	host, err := netip.ParsePrefix(address)
+	if err != nil {
+		return "", "", fmt.Errorf("control welcome node address: %w", err)
+	}
+	if host.Bits() != host.Addr().BitLen() || !network.Contains(host.Addr()) {
+		return "", "", fmt.Errorf("control welcome node address %q must be a host prefix within %q", address, cidr)
+	}
+	return address, network.Masked().String(), nil
 }
 
 func applyEvent(peers map[string]control.PeerLease, event control.Event) (string, bool) {

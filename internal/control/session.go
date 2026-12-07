@@ -175,11 +175,7 @@ func (s *Session) handleRelay(frame []byte) {
 }
 
 func (s *Session) heartbeatLoop(ctx context.Context, leaseSeconds int) {
-	interval := time.Duration(leaseSeconds) * time.Second / 2
-	if interval < 10*time.Second {
-		interval = 10 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(heartbeatInterval(leaseSeconds))
 	defer ticker.Stop()
 	for {
 		select {
@@ -192,6 +188,14 @@ func (s *Session) heartbeatLoop(ctx context.Context, leaseSeconds int) {
 			}
 		}
 	}
+}
+
+func heartbeatInterval(leaseSeconds int) time.Duration {
+	interval := time.Duration(leaseSeconds) * time.Second / 2
+	if interval <= 0 {
+		return 10 * time.Second
+	}
+	return interval
 }
 
 func (s *Session) writeJSON(ctx context.Context, value any) error {
